@@ -198,14 +198,36 @@ ipcMain.handle('win:isMaximized', (e) => {
   return !!(w && w.isMaximized());
 });
 
+async function getLastDir() {
+  const state = await readState();
+  const cand = state.lastDir || (state.recent && state.recent[0] ? path.dirname(state.recent[0].path) : '');
+  if (!cand) return undefined;
+  try {
+    const st = await fsp.stat(cand);
+    return st.isDirectory() ? cand : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+async function resolveDefaultPath(nameOrPath) {
+  const dir = await getLastDir();
+  if (!nameOrPath) return dir;
+  if (path.isAbsolute(nameOrPath)) return nameOrPath;
+  return dir ? path.join(dir, nameOrPath) : nameOrPath;
+}
+
 ipcMain.handle('dialog:openPdf', async (e, opts = {}) => {
   const w = BrowserWindow.fromWebContents(e.sender);
+  const defaultPath = opts.defaultPath || await getLastDir();
   const result = await dialog.showOpenDialog(w, {
     title: opts.title || '打开 PDF',
+    ...(defaultPath ? { defaultPath } : {}),
     properties: ['openFile', 'multiSelections'],
     filters: [{ name: 'PDF 文档', extensions: ['pdf'] }],
   });
   if (result.canceled) return [];
+  if (result.filePaths[0]) await writeState({ lastDir: path.dirname(result.filePaths[0]) });
   const files = [];
   for (const p of result.filePaths) {
     try {
@@ -242,30 +264,37 @@ ipcMain.handle('file:write', async (e, filePath, data, opts = {}) => {
 
 ipcMain.handle('dialog:savePdf', async (e, defaultName) => {
   const w = BrowserWindow.fromWebContents(e.sender);
+  const defaultPath = await resolveDefaultPath(defaultName || 'document.pdf');
   const result = await dialog.showSaveDialog(w, {
     title: '保存 PDF',
-    defaultPath: defaultName || 'document.pdf',
+    defaultPath,
     filters: [{ name: 'PDF 文档', extensions: ['pdf'] }],
   });
+  if (!result.canceled && result.filePath) await writeState({ lastDir: path.dirname(result.filePath) });
   return result.canceled ? null : result.filePath;
 });
 
 ipcMain.handle('dialog:saveFile', async (e, opts) => {
   const w = BrowserWindow.fromWebContents(e.sender);
+  const defaultPath = await resolveDefaultPath(opts.defaultName);
   const result = await dialog.showSaveDialog(w, {
     title: opts.title || '保存',
-    defaultPath: opts.defaultName,
+    ...(defaultPath ? { defaultPath } : {}),
     filters: opts.filters || [{ name: '所有文件', extensions: ['*'] }],
   });
+  if (!result.canceled && result.filePath) await writeState({ lastDir: path.dirname(result.filePath) });
   return result.canceled ? null : result.filePath;
 });
 
 ipcMain.handle('dialog:chooseDir', async (e, title) => {
   const w = BrowserWindow.fromWebContents(e.sender);
+  const defaultPath = await getLastDir();
   const result = await dialog.showOpenDialog(w, {
     title: title || '选择文件夹',
+    ...(defaultPath ? { defaultPath } : {}),
     properties: ['openDirectory', 'createDirectory'],
   });
+  if (!result.canceled && result.filePaths[0]) await writeState({ lastDir: result.filePaths[0] });
   return result.canceled ? null : result.filePaths[0];
 });
 
@@ -308,7 +337,7 @@ async function addRecent(filePath) {
   const state = await readState();
   const list = (state.recent || []).filter((r) => r.path !== filePath);
   list.unshift({ path: filePath, name: path.basename(filePath), at: Date.now() });
-  await writeState({ recent: list.slice(0, 20) });
+  await writeState({ recent: list.slice(0, 20), lastDir: path.dirname(filePath) });
 }
 
 /* ------------------------------------------------------------------ */

@@ -40,20 +40,23 @@ function annotDict(pdfDoc, page, a) {
     dict = ctx.obj({ ...common, Subtype: sub, C: colorArr(a.color), CA: 0.42, QuadPoints: quads, ...contents });
   } else if (a.type === 'note') {
     dict = ctx.obj({ ...common, Subtype: 'Text', Name: 'Comment', C: colorArr(a.color), Open: false, ...contents });
-  } else if (a.type === 'rect') {
-    dict = ctx.obj({ ...common, Subtype: 'Square', C: colorArr(a.color), BS: { W: a.strokeWidth || 2, S: 'S' }, ...contents });
+  } else if (a.type === 'rect' || a.type === 'circle') {
+    dict = ctx.obj({ ...common, Subtype: a.type === 'circle' ? 'Circle' : 'Square', C: colorArr(a.color), BS: { W: a.strokeWidth || 2, S: 'S' }, ...contents });
   } else if (a.type === 'ink') {
     dict = ctx.obj({
       ...common, Subtype: 'Ink', C: colorArr(a.color),
       BS: { W: a.strokeWidth || 2, S: 'S' },
       InkList: [a.points.flatMap((p) => [p[0], p[1]])],
+      ...contents,
     });
-  } else if (a.type === 'arrow') {
+  } else if (a.type === 'arrow' || a.type === 'measure') {
+    const isMeasure = a.type === 'measure';
     dict = ctx.obj({
       ...common, Subtype: 'Line', C: colorArr(a.color),
       L: [a.points[0][0], a.points[0][1], a.points[1][0], a.points[1][1]],
-      LE: [PDFName.of('None'), PDFName.of('OpenArrow')],
-      BS: { W: a.strokeWidth || 2, S: 'S' },
+      LE: [PDFName.of(isMeasure ? 'Butt' : 'None'), PDFName.of(isMeasure ? 'Butt' : 'OpenArrow')],
+      BS: { W: a.strokeWidth || (isMeasure ? 1.5 : 2), S: 'S' },
+      ...contents,
     });
   }
   return dict;
@@ -340,15 +343,17 @@ export async function transformRaster(dataUrl, opts = {}) {
   const rot = ((Math.round(num(opts.rotate, 0)) % 360) + 360) % 360;
   if (!rot && !opts.flipH && !opts.flipV) return dataUrl;
   const img = await loadImage(dataUrl);
+  const iw = img.naturalWidth || img.width;
+  const ih = img.naturalHeight || img.height;
+  const swap = rot === 90 || rot === 270;
   const c = document.createElement('canvas');
-  c.width = img.naturalWidth || img.width;
-  c.height = img.naturalHeight || img.height;
+  c.width = swap ? ih : iw;
+  c.height = swap ? iw : ih;
   const ctx = c.getContext('2d');
   ctx.translate(c.width / 2, c.height / 2);
   ctx.rotate((rot * Math.PI) / 180);
-  const f = rot === 90 || rot === 270 ? Math.min(c.width / c.height, c.height / c.width) : 1;
-  ctx.scale((opts.flipH ? -1 : 1) * f, (opts.flipV ? -1 : 1) * f);
-  ctx.drawImage(img, -c.width / 2, -c.height / 2);
+  ctx.scale(opts.flipH ? -1 : 1, opts.flipV ? -1 : 1);
+  ctx.drawImage(img, -iw / 2, -ih / 2);
   return c.toDataURL('image/png');
 }
 
@@ -389,9 +394,10 @@ export async function savePdf(bytes, annots = [], fields = {}, opts = {}) {
   const vectorAnnots = [];
   for (const a of annots) {
     if (!pages[a.page - 1]) continue;
-    if (a.type === 'textbox' || a.type === 'image' || a.type === 'sign') {
+    if (a.type === 'textbox' || a.type === 'image' || a.type === 'sign' || a.type === 'stamp') {
       let dataUrl = null;
       if (a.type === 'textbox') dataUrl = textboxToPng(a, 3);
+      else if (a.type === 'stamp') dataUrl = stampToPng(a.content || '已批准', a.color || '#d7373f', a.subtext || '');
       else dataUrl = await transformRaster(a.dataUrl, a);
       if (dataUrl) {
         // 文本框默认先在底下铺一层白，盖住被替换的原文；否则新旧文字叠在一起没法看
@@ -533,11 +539,19 @@ export async function rasterize(bytes, renderFn, opts = {}) {
     const ctx = canvas.getContext('2d');
     if (boxes.length) {
       ctx.fillStyle = '#000';
+      const vp = canvas._viewport;
       for (const b of boxes) {
         const rect = b.rect;
-        const x = rect[0] * scale;
-        const y = canvas.height - rect[3] * scale;
-        ctx.fillRect(x, y, (rect[2] - rect[0]) * scale, (rect[3] - rect[1]) * scale);
+        if (vp) {
+          const rr = vp.convertToViewportRectangle(rect);
+          const x = Math.min(rr[0], rr[2]);
+          const y = Math.min(rr[1], rr[3]);
+          ctx.fillRect(x, y, Math.abs(rr[2] - rr[0]), Math.abs(rr[3] - rr[1]));
+        } else {
+          const x = rect[0] * scale;
+          const y = canvas.height - rect[3] * scale;
+          ctx.fillRect(x, y, (rect[2] - rect[0]) * scale, (rect[3] - rect[1]) * scale);
+        }
       }
     }
     const jpg = canvas.toDataURL('image/jpeg', quality);
@@ -582,4 +596,134 @@ export async function pageSizes(bytes) {
     const { width, height } = p.getSize();
     return { width, height, rotation: p.getRotation().angle || 0 };
   });
+}
+
+/** 渲染印章为高分辨率透明 PNG（对齐 Acrobat stamp.aapp1 AddStamp） */
+export function stampToPng(label = '已批准', color = '#d7373f', subtext = '') {
+  const scale = 3;
+  const w = 156, h = subtext ? 54 : 42;
+  const c = document.createElement('canvas');
+  c.width = w * scale;
+  c.height = h * scale;
+  const ctx = c.getContext('2d');
+  ctx.scale(scale, scale);
+  ctx.strokeStyle = color;
+  ctx.fillStyle = color;
+  ctx.lineWidth = 2.5;
+  ctx.beginPath();
+  ctx.roundRect(3, 3, w - 6, h - 6, 7);
+  ctx.stroke();
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.roundRect(7, 7, w - 14, h - 14, 4);
+  ctx.stroke();
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.font = '700 18px "Microsoft YaHei", "SimHei", sans-serif';
+  ctx.fillText(label, w / 2, subtext ? h / 2 - 7 : h / 2 + 1);
+  if (subtext) {
+    ctx.font = '400 10px "Microsoft YaHei", sans-serif';
+    ctx.fillText(subtext, w / 2, h / 2 + 13);
+  }
+  return c.toDataURL('image/png');
+}
+
+/** 添加文字水印（对齐 Acrobat edit.aapp1 Watermark） */
+export async function addWatermark(bytes, opts = {}) {
+  const { text = '内部资料', fontSize = 44, angle = -35, opacity = 0.22, color = '#d7373f', pages = null } = opts;
+  const pdfDoc = await loadDoc(bytes);
+  const all = pdfDoc.getPages();
+  const c = document.createElement('canvas');
+  const scale = 2;
+  const box = Math.max(240, Math.min(720, text.length * fontSize * 1.4 + 120));
+  c.width = box * scale;
+  c.height = box * scale;
+  const ctx = c.getContext('2d');
+  ctx.scale(scale, scale);
+  ctx.translate(box / 2, box / 2);
+  ctx.rotate((angle * Math.PI) / 180);
+  ctx.fillStyle = color;
+  ctx.globalAlpha = Math.max(0.05, Math.min(1, opacity));
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.font = `700 ${fontSize}px "Microsoft YaHei", "SimHei", sans-serif`;
+  ctx.fillText(text, 0, 0);
+  const img = await pdfDoc.embedPng(dataUrlBytes(c.toDataURL('image/png')));
+  all.forEach((p, i) => {
+    if (pages && !pages.has(i)) return;
+    const { width, height } = p.getSize();
+    const s = Math.min(width * 0.85, height * 0.85, box);
+    p.drawImage(img, { x: (width - s) / 2, y: (height - s) / 2, width: s, height: s });
+  });
+  return pdfDoc.save({ useObjectStreams: true });
+}
+
+/** 添加页眉和页脚（对齐 Acrobat edit.aapp1 HeaderFooter） */
+export async function addHeaderFooter(bytes, opts = {}) {
+  const { header = '', footer = '第 {page} 页 / 共 {total} 页', fontSize = 10, color = '#444444', margin = 24 } = opts;
+  const pdfDoc = await loadDoc(bytes);
+  const all = pdfDoc.getPages();
+  const total = all.length;
+  const expand = (tpl, n) => String(tpl || '').replace(/\{page\}/g, String(n)).replace(/\{total\}/g, String(total));
+  const renderLine = async (txt, wPt) => {
+    const scale = 2;
+    const hPt = Math.max(18, fontSize * 1.8);
+    const c = document.createElement('canvas');
+    c.width = Math.round(wPt * scale);
+    c.height = Math.round(hPt * scale);
+    const ctx = c.getContext('2d');
+    ctx.scale(scale, scale);
+    ctx.fillStyle = color;
+    ctx.font = `400 ${fontSize}px "Microsoft YaHei", sans-serif`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(txt, wPt / 2, hPt / 2);
+    return { img: await pdfDoc.embedPng(dataUrlBytes(c.toDataURL('image/png'))), hPt };
+  };
+  for (let i = 0; i < total; i++) {
+    const p = all[i];
+    const { width, height } = p.getSize();
+    const ht = expand(header, i + 1).trim();
+    const ft = expand(footer, i + 1).trim();
+    if (ht) {
+      const { img, hPt } = await renderLine(ht, width - margin * 2);
+      p.drawImage(img, { x: margin, y: height - margin - hPt, width: width - margin * 2, height: hPt });
+    }
+    if (ft) {
+      const { img, hPt } = await renderLine(ft, width - margin * 2);
+      p.drawImage(img, { x: margin, y: margin, width: width - margin * 2, height: hPt });
+    }
+  }
+  return pdfDoc.save({ useObjectStreams: true });
+}
+
+/** 裁剪页面 CropBox（对齐 Acrobat pages.aapp1 CropPages） */
+export async function cropPdfPages(bytes, indices, margins = {}) {
+  const pdfDoc = await loadDoc(bytes);
+  const all = pdfDoc.getPages();
+  const l = Math.max(0, Number(margins.l) || 0);
+  const r = Math.max(0, Number(margins.r) || 0);
+  const t = Math.max(0, Number(margins.t) || 0);
+  const b = Math.max(0, Number(margins.b) || 0);
+  for (const i of indices) {
+    const p = all[i];
+    if (!p) continue;
+    const { width, height } = p.getSize();
+    const nw = Math.max(36, width - l - r);
+    const nh = Math.max(36, height - t - b);
+    p.setCropBox(l, b, nw, nh);
+  }
+  return pdfDoc.save();
+}
+
+/** 替换指定页（对齐 Acrobat pages.aapp1 ReplacePages） */
+export async function replacePage(bytes, targetIdx, otherBytes, sourceIdx = 0) {
+  const base = await loadDoc(bytes);
+  const other = await loadDoc(otherBytes);
+  if (targetIdx < 0 || targetIdx >= base.getPageCount()) throw new Error('目标页超出范围');
+  const si = Math.max(0, Math.min(sourceIdx, other.getPageCount() - 1));
+  const [copied] = await base.copyPages(other, [si]);
+  base.removePage(targetIdx);
+  base.insertPage(targetIdx, copied);
+  return base.save();
 }

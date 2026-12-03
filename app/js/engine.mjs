@@ -156,5 +156,6 @@ export async function renderPageOffscreen(pdf, pageNum, scale, rotation = 0) {
   const vp = page.getViewport({ scale, rotation: ((page.rotate || 0) + rotation) % 360 });
   const canvas = document.createElement('canvas');
   await renderPage(pdf, pageNum, canvas, vp, 1).then((t) => t.promise);
+  canvas._viewport = vp;
   return canvas;
 }

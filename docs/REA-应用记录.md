@@ -208,3 +208,30 @@ REA 那句"证据不全导致的没看到不等于不存在"，反过来也成�
    边打字边改会跳。现在 `styleEditLayer()` 是唯一来源，两边同时更新。
 2. **回车后框的位置算错**：`syncHeight()` 里 `el.style.top = (rect[3]-hpt) + 'px'` 把
    PDF 点当屏幕像素用，缩放不是 100% 时框会跳走。改成直接调 `placeTextbox()` 走同一套换算。
+
+---
+
+## 1.1.0：Bug 修复、测量工具与模块化拆分
+
+1. **Bug 修复**：
+   - `transformRaster()` 旋转 90°/270° 时改用宽高互换画布，消除保存后缩水留白（`img-props` 实测旋转后位图尺寸为 `100×400`）；
+   - `rasterize()` 在旋转页上修订时改为优先使用 `viewport.convertToViewportRectangle()` 换算遮盖坐标；
+   - `ink` / `arrow` 矢量注释改用局部相对坐标并补齐透明命中层与 `.del` 删除按钮；
+   - 补齐 `Ctrl+D` 文档属性快捷键，保护输入框/文本框内 `Ctrl+Z` / `Ctrl+Y` 不误触发整页撤销；
+   - `startAnnotMove()` 的 `setPointerCapture` 增加异常保护，避免合成指针事件抛 `NotFoundError`。
+2. **新增功能**：新增「测量」工具（`measure`），支持页面拖拽测距与 `mm / cm / in / pt` 单位切换，并将标尺写回标准 PDF `Line` 注释（`MINIPDF_SCENE=measure` 实测 `50.27 mm`，`savedAnnots: 1`）。
+3. **模块化拆分**：将原 3129 行的 `app/js/app.mjs` 拆分为 `menus.mjs`、`panels.mjs`、`bridge.mjs`、`smoke.mjs` 与精简后的 `app.mjs`（1948 行）。
+
+## 1.1.1：记住上次打开/保存目录
+
+- `electron/main.cjs` 新增 `getLastDir()` / `resolveDefaultPath()`，在 `state.json` 持久化 `lastDir`，并接入 `dialog:openPdf`、`dialog:savePdf`、`dialog:saveFile`、`dialog:chooseDir` 与 `addRecent()`，打开、保存和选目录均默认定位到上次路径。
+
+## 1.2.0：深入解析 Acrobat `Languages.cab` 32 个模块并补齐高频能力
+
+- **REA 取证**：从 `D:\下载\pdf软件\Acrobat DC 2023\Languages.cab` 展开 1677 个 `.aapp*` 界面定义（32 个 `.aapp1` 英文命令模块，`.aapp24` 为简体中文），重点比对 `edit.aapp1`（`Watermark` / `HeaderFooter`）、`comments.aapp1`（`Circle` / `LineThicknessCmd`）、`stamp.aapp1`（`AddStamp`）与 `pages.aapp1`（`CropPages` / `ReplacePages`）。
+- **落地更新**：新增文字水印（斜角/字号/透明度/颜色/页范围）、页眉页脚（支持 `{page}/{total}`）、椭圆标准注释（`Circle`）、线宽选择（`1/2/4/6pt`）、图章工具（5 种预置 + 自定义文字与日期）、页面 `CropBox` 裁剪与页面替换。
+- **验证（`MINIPDF_SCENE=acrobat-ext`）**：`circleSaved: true`、`stampXObjects: 1`、`wmHfXObjects: 3`、`cropBox: [595,842] -> [555,782]`、`ok: true`。
+
+## 1.2.1：修复标题栏空白区域无法拖动窗口
+
+- `app/css/app.css` 将 `#tabstrip` 由 `-webkit-app-region: no-drag` 改为 `drag`，仅对 `.doc-tab` 与 `.tab-new` 保留 `no-drag`。

@@ -99,9 +99,10 @@ code { font-family: "Cascadia Mono", Consolas, monospace; font-size: 11.5px; bac
   font-size: 12.5px;
 }
 .menu-btn:hover, .menu-btn.open { background: rgba(255,255,255,.11); color: #fff; }
-#tabstrip { flex: 1; display: flex; align-items: flex-end; gap: 2px; padding: 5px 4px 0; min-width: 0; -webkit-app-region: no-drag; }
+#tabstrip { flex: 1; display: flex; align-items: flex-end; gap: 2px; padding: 5px 4px 0; min-width: 0; -webkit-app-region: drag; }
 #tabs { display: flex; align-items: flex-end; gap: 2px; overflow: hidden; }
 .doc-tab {
+  -webkit-app-region: no-drag;
   display: flex; align-items: center; gap: 7px;
   height: 28px; max-width: 230px; min-width: 118px;
   padding: 0 6px 0 10px;
@@ -117,7 +118,7 @@ code { font-family: "Cascadia Mono", Consolas, monospace; font-size: 11.5px; bac
 .doc-tab .tab-close:hover { background: rgba(0,0,0,.12); opacity: 1; }
 .doc-tab .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); flex: none; }
 .doc-tab .tab-ic { flex: none; opacity: .8; }
-.tab-new { width: 28px; height: 28px; border-radius: 5px; color: #cfd5d9; display: grid; place-items: center; margin-left: 4px; }
+.tab-new { -webkit-app-region: no-drag; width: 28px; height: 28px; border-radius: 5px; color: #cfd5d9; display: grid; place-items: center; margin-left: 4px; }
 .tab-new:hover { background: rgba(255,255,255,.12); color: #fff; }
 .winctrls { display: flex; -webkit-app-region: no-drag; }
 .winctrls button { width: 46px; display: grid; place-items: center; color: #c6ccd0; }
@@ -250,8 +251,15 @@ body.tool-text #viewer { cursor: text; }
 }
 .annot.note svg { width: 14px; height: 14px; }
 .annot.box { border: 2px solid; }
+.annot.box.circle { border-radius: 50%; }
 .annot.arrow { overflow: visible; }
 .annot.ink { overflow: visible; }
+.annot.measure { overflow: visible; }
+.measure-badge {
+  position: absolute; transform: translate(-50%, -115%); padding: 1px 6px; border-radius: 4px;
+  background: rgba(20, 115, 230, .92); color: #fff; font-size: 11px; font-weight: 600;
+  white-space: nowrap; pointer-events: none; box-shadow: 0 1px 3px rgba(0,0,0,.25); z-index: 10;
+}
 /* 文本框：平时显示 canvas（就是保存后的样子），只有进入输入状态才换成 contenteditable */
 .annot.textbox { border: 1px dashed rgba(20,115,230,.55); cursor: text; overflow: hidden; }
 .annot.textbox .tb-canvas { display: block; }
@@ -293,6 +301,7 @@ body.tool-text #viewer { cursor: text; }
 .annot .del {
   position: absolute; right: -9px; top: -9px; width: 18px; height: 18px; border-radius: 50%;
   background: var(--danger); color: #fff; display: none; place-items: center; box-shadow: 0 1px 3px rgba(0,0,0,.4);
+  pointer-events: auto;
 }
 .annot.selected .del { display: grid; }
 .search-hits { position: absolute; inset: 0; z-index: 4; pointer-events: none; }

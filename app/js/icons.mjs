@@ -84,6 +84,9 @@ const P = {
   back: '<rect x="10" y="10" width="11" height="11" rx="1.5"/><rect x="3" y="3" width="11" height="11" rx="1.5" fill="currentColor" fill-opacity=".18"/>',
   mark: '<path d="M6 3h12v18l-6-4.5L6 21z"/><path d="M9 8h6"/>',
   crop: '<path d="M6 2v16h16"/><path d="M2 6h16v16"/>',
+  ruler: '<path d="M3 15.5L15.5 3l5.5 5.5L8.5 21z"/><path d="M7.5 11l2 2M10.5 8l2 2M13.5 5l2 2"/>',
+  stamp: '<path d="M5 18h14v3H5z"/><path d="M7 18v-2a2 2 0 0 1 2-2h6a2 2 0 0 1 2 2v2"/><path d="M10 14V9a3 3 0 1 1 4 0v5"/>',
+  watermark: '<path d="M12 3s6 6.5 6 11a6 6 0 1 1-12 0c0-4.5 6-11 6-11z"/>',
 };
 
 export function icon(name, size = 18, cls = '') {

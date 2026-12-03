@@ -1,10 +1,10 @@
 import { h, clamp, uid } from './util.mjs';
 import { getPageViewport, renderPage, renderTextLayer, getWidgets } from './engine.mjs';
-import { renderTextBox, textBoxHeight } from './ops.mjs';
+import { renderTextBox, textBoxHeight, stampToPng } from './ops.mjs';
 import { icon } from './icons.mjs';
 
 const SEL_TOOLS = new Set(['highlight', 'underline', 'strikeout']);
-const DRAW_TOOLS = new Set(['rect', 'arrow', 'ink', 'note', 'freetext', 'textbox', 'sign', 'image', 'redact']);
+const DRAW_TOOLS = new Set(['rect', 'circle', 'arrow', 'ink', 'note', 'freetext', 'textbox', 'sign', 'image', 'stamp', 'redact', 'measure']);
 const COLOR_DEFAULT = '#ffe14d';
 
 export class Viewer {
@@ -666,14 +666,15 @@ export class Viewer {
     const pageInfo = this.doc.pages[hit.idx];
     const base = { page, color: this.cb.getColor?.() || COLOR_DEFAULT, author: '我', ts: Date.now() };
 
-    if (tool === 'note' || tool === 'freetext' || tool === 'textbox' || tool === 'sign' || tool === 'image') {
+    if (tool === 'note' || tool === 'freetext' || tool === 'textbox' || tool === 'sign' || tool === 'image' || tool === 'stamp') {
       const isText = tool === 'textbox' || tool === 'freetext';
       const st = isText ? (this.cb.getTextStyle?.() || {}) : null;
       const fsPt = (st && st.fontSize) || this.cb.getFontSize?.() || 12;
       // 图片/签名按原始宽高比放，不然手写字会被拉扁
       const ratio = isText ? null : (this.cb.getAssetRatio?.() || 2.6);
-      const wPt = tool === 'note' ? 18 : isText ? 190 : 132;
-      const hPt = tool === 'note' ? 18 : isText ? Math.max(18, fsPt * 1.7) : Math.max(10, wPt / ratio);
+      const stamp = tool === 'stamp' ? (this.cb.getStamp?.() || { label: '已批准', color: '#d7373f', withDate: true }) : null;
+      const wPt = tool === 'note' ? 18 : isText ? 190 : tool === 'stamp' ? 136 : 132;
+      const hPt = tool === 'note' ? 18 : isText ? Math.max(18, fsPt * 1.7) : tool === 'stamp' ? (stamp.withDate ? 47 : 37) : Math.max(10, wPt / ratio);
       // 别让框跑到页面外面去
       const pw = pageInfo?.w || 612;
       const ph = pageInfo?.h || 792;
@@ -681,11 +682,14 @@ export class Viewer {
       const y2 = clamp(pdfPt[1], 8, ph - 4);
       const x2 = Math.min(x1 + wPt, pw - 4);
       const y1 = Math.max(2, y2 - hPt);
+      const today = new Date().toISOString().slice(0, 10);
       const partial = {
         ...base,
         type: isText ? 'textbox' : tool,
+        color: stamp ? stamp.color : base.color,
         rects: [[x1, y1, x2, y2]],
-        content: '',
+        content: stamp ? stamp.label : '',
+        subtext: stamp && stamp.withDate ? today : '',
         erase: isText ? this.cb.getErase?.() !== false : false,
         dataUrl: tool === 'sign' ? this.cb.getSignature?.() : tool === 'image' ? this.cb.getImage?.() : null,
         redact: false,
@@ -710,20 +714,29 @@ export class Viewer {
       kind: 'draw', tool, pageEl: hit.el, idx: hit.idx, start: p, cur: p, startPt: pdfPt,
       color: base.color, preview, pageInfo, page,
     };
-    if (tool === 'ink') {
-      const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    if (tool === 'ink' || tool === 'measure') {
+      const ns = 'http://www.w3.org/2000/svg';
+      const svg = document.createElementNS(ns, 'svg');
       svg.setAttribute('class', 'ink-preview');
       svg.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;pointer-events:none;z-index:9';
-      const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+      const path = document.createElementNS(ns, 'path');
       path.setAttribute('fill', 'none');
-      path.setAttribute('stroke', base.color);
-      path.setAttribute('stroke-width', '2');
+      path.setAttribute('stroke', tool === 'measure' ? '#1473e6' : base.color);
+      path.setAttribute('stroke-width', tool === 'measure' ? '1.5' : '2');
+      if (tool === 'measure') path.setAttribute('stroke-dasharray', '4 3');
       svg.append(path);
       hit.el.append(svg);
       preview.remove();
       this.drag.svg = svg;
       this.drag.path = path;
       this.drag.points = [p];
+      if (tool === 'measure') {
+        const badge = h('div', { class: 'measure-badge', text: '0.0 ' + (this.cb.getMeasureUnit?.() || 'mm') });
+        badge.style.left = p.x + 'px';
+        badge.style.top = (p.y - 22) + 'px';
+        hit.el.append(badge);
+        this.drag.badge = badge;
+      }
     }
   }
 
@@ -732,6 +745,19 @@ export class Viewer {
       d.points.push(p);
       const dpath = d.points.map((pt, i) => (i ? 'L' : 'M') + pt.x.toFixed(1) + ' ' + pt.y.toFixed(1)).join(' ');
       d.path.setAttribute('d', dpath);
+      return;
+    }
+    if (d.tool === 'measure') {
+      d.path.setAttribute('d', `M${d.start.x.toFixed(1)} ${d.start.y.toFixed(1)} L${p.x.toFixed(1)} ${p.y.toFixed(1)}`);
+      const a = d.startPt;
+      const b = this.toPdf(d.pageEl, p.x, p.y);
+      const unit = this.cb.getMeasureUnit?.() || 'mm';
+      const m = calcMeasure(a, b, unit);
+      if (d.badge) {
+        d.badge.textContent = m.label;
+        d.badge.style.left = ((d.start.x + p.x) / 2) + 'px';
+        d.badge.style.top = ((d.start.y + p.y) / 2 - 18) + 'px';
+      }
       return;
     }
     const x = Math.min(d.start.x, p.x), y = Math.min(d.start.y, p.y);
@@ -744,6 +770,7 @@ export class Viewer {
 
   finishDraw(d, p, e) {
     const base = { page: d.page, color: d.color, author: '我', ts: Date.now() };
+    const sw = this.cb.getStrokeWidth?.() || 2;
     if (d.tool === 'ink') {
       d.svg?.remove();
       if (!d.points || d.points.length < 2) return;
@@ -753,8 +780,24 @@ export class Viewer {
       });
       const xs = pts.map((q) => q[0]), ys = pts.map((q) => q[1]);
       this.cb.onCreateAnnot?.({
-        ...base, type: 'ink', points: pts, strokeWidth: 2,
+        ...base, type: 'ink', points: pts, strokeWidth: sw,
         rects: [[Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)]],
+      });
+      return;
+    }
+    if (d.tool === 'measure') {
+      d.svg?.remove();
+      d.badge?.remove();
+      const a = d.startPt;
+      const b = this.toPdf(d.pageEl, p.x, p.y);
+      const unit = this.cb.getMeasureUnit?.() || 'mm';
+      const m = calcMeasure(a, b, unit);
+      if (m.distPt < 2) return;
+      const rect = [Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.max(a[0], b[0]), Math.max(a[1], b[1])];
+      this.cb.onMeasure?.(m);
+      this.cb.onCreateAnnot?.({
+        ...base, type: 'measure', color: '#1473e6', rects: [rect], points: [a, b],
+        unit, content: m.label, strokeWidth: 1.5,
       });
       return;
     }
@@ -766,25 +809,26 @@ export class Viewer {
       rect[3] = rect[1] + 24;
     }
     if (d.tool === 'redact') this.cb.onRedact?.(rect, d.page);
-    else if (d.tool === 'rect') this.cb.onCreateAnnot?.({ ...base, type: 'rect', rects: [rect], strokeWidth: 2 });
-    else if (d.tool === 'arrow') this.cb.onCreateAnnot?.({ ...base, type: 'arrow', rects: [rect], points: [a, b], strokeWidth: 2 });
+    else if (d.tool === 'rect') this.cb.onCreateAnnot?.({ ...base, type: 'rect', rects: [rect], strokeWidth: sw });
+    else if (d.tool === 'circle') this.cb.onCreateAnnot?.({ ...base, type: 'circle', rects: [rect], strokeWidth: sw });
+    else if (d.tool === 'arrow') this.cb.onCreateAnnot?.({ ...base, type: 'arrow', rects: [rect], points: [a, b], strokeWidth: sw });
   }
 
   startAnnotMove(e, annotEl) {
     const a = this.doc.annots.find((x) => x.id === annotEl.dataset.id);
-    // 手绘/箭头/图形不支持拖动；已经写进文件的也不再挪（字节里已有它）
-    if (!a || a.inFile || !['note', 'textbox', 'image', 'sign'].includes(a.type)) return;
+    // 已经写进文件的不再挪（字节里已有它）
+    if (!a || a.inFile || !['note', 'textbox', 'image', 'sign', 'stamp', 'rect', 'circle'].includes(a.type)) return;
     this.drag = {
       kind: 'annot-move', id: a.id, el: annotEl, startX: e.clientX, startY: e.clientY,
       orig: a.rects[0].slice(), pageEl: annotEl.closest('.page'), dx: 0, dy: 0,
     };
-    annotEl.setPointerCapture?.(e.pointerId);
+    try { annotEl.setPointerCapture?.(e.pointerId); } catch {}
   }
 
   /* 用方向键微调位置：1pt，按住 Shift 是 10pt */
   nudge(id, dx, dy) {
     const a = this.doc?.annots.find((x) => x.id === id);
-    if (!a || a.inFile || !['note', 'textbox', 'image', 'sign', 'rect'].includes(a.type)) return;
+    if (!a || a.inFile || !['note', 'textbox', 'image', 'sign', 'stamp', 'rect', 'circle'].includes(a.type)) return;
     a.rects = a.rects.map((r) => [r[0] + dx, r[1] + dy, r[2] + dx, r[3] + dy]);
     if (a.points) a.points = a.points.map((p) => [p[0] + dx, p[1] + dy]);
     this.cb.onAnnotChanged?.(a.id);
@@ -865,7 +909,12 @@ export class Viewer {
     } else if (a.type === 'note') {
       el = h('div', { class: 'annot note', title: a.content || '便签', html: icon('comment', 14), style: { left: left + 'px', top: top + 'px', background: color } });
     } else if (a.type === 'rect') {
-      el = h('div', { class: 'annot box', style: { left: left + 'px', top: top + 'px', width: w + 'px', height: hh + 'px', borderColor: color } });
+      el = h('div', { class: 'annot box', style: { left: left + 'px', top: top + 'px', width: w + 'px', height: hh + 'px', borderColor: color, borderWidth: `${a.strokeWidth || 2}px` } });
+    } else if (a.type === 'circle') {
+      el = h('div', { class: 'annot box circle', style: { left: left + 'px', top: top + 'px', width: w + 'px', height: hh + 'px', borderColor: color, borderWidth: `${a.strokeWidth || 2}px` } });
+    } else if (a.type === 'stamp') {
+      const url = a.dataUrl || (a.dataUrl = stampToPng(a.content || '已批准', color, a.subtext || ''));
+      el = h('img', { class: 'annot img stamp', src: url, style: { left: left + 'px', top: top + 'px', width: w + 'px', height: hh + 'px' } });
     } else if (a.type === 'textbox') {
       const canvas = h('canvas', { class: 'tb-canvas' });
       const edit = h('div', { class: 'tb-edit', contenteditable: 'true', spellcheck: 'false' });
@@ -907,44 +956,50 @@ export class Viewer {
       el = h('img', { class: 'annot img', src: a.dataUrl, style: { left: left + 'px', top: top + 'px', width: w + 'px', height: hh + 'px', transform: this.rasterTransform(a) } });
     } else if (a.type === 'ink') {
       el = h('div', { class: 'annot ink', style: { left: left + 'px', top: top + 'px', width: Math.max(2, w) + 'px', height: Math.max(2, hh) + 'px', pointerEvents: 'none' } });
-      const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+      const ns = 'http://www.w3.org/2000/svg';
+      const svg2 = document.createElementNS(ns, 'svg');
+      svg2.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;overflow:visible;pointer-events:none';
       const d = (a.points || []).map((pt, i) => {
         const q = vp.convertToViewportPoint(pt[0], pt[1]);
-        return (i ? 'L' : 'M') + q[0].toFixed(1) + ' ' + q[1].toFixed(1);
+        return (i ? 'L' : 'M') + (q[0] - left).toFixed(1) + ' ' + (q[1] - top).toFixed(1);
       }).join(' ');
+      const path = document.createElementNS(ns, 'path');
       path.setAttribute('d', d);
       path.setAttribute('fill', 'none');
       path.setAttribute('stroke', color);
       path.setAttribute('stroke-width', String(a.strokeWidth || 2));
       path.setAttribute('stroke-linecap', 'round');
       path.setAttribute('stroke-linejoin', 'round');
-      path.style.pointerEvents = 'visibleStroke';
-      path.style.pointerEvents = 'stroke';
-      path.setAttribute('cursor', 'pointer');
-      const hit = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+      const hit = document.createElementNS(ns, 'path');
       hit.setAttribute('d', d);
       hit.setAttribute('fill', 'none');
       hit.setAttribute('stroke', 'transparent');
-      hit.setAttribute('stroke-width', '12');
+      hit.setAttribute('stroke-width', '14');
       hit.style.pointerEvents = 'stroke';
       hit.style.cursor = 'pointer';
-      hit.dataset.id = a.id;
-      hit.dataset.type = 'ink';
-      el.append(path);
-      return el;
+      svg2.append(path, hit);
+      el.append(svg2);
     } else if (a.type === 'arrow') {
       el = h('div', { class: 'annot arrow', style: { left: left + 'px', top: top + 'px', width: Math.max(2, w) + 'px', height: Math.max(2, hh) + 'px', pointerEvents: 'none' } });
       const p1 = vp.convertToViewportPoint(a.points[0][0], a.points[0][1]);
       const p2 = vp.convertToViewportPoint(a.points[1][0], a.points[1][1]);
+      const d = `M${(p1[0] - left).toFixed(1)} ${(p1[1] - top).toFixed(1)} L${(p2[0] - left).toFixed(1)} ${(p2[1] - top).toFixed(1)}`;
       const ns = 'http://www.w3.org/2000/svg';
       const svg2 = document.createElementNS(ns, 'svg');
-      svg2.style.cssText = 'position:absolute;inset:0;overflow:visible';
+      svg2.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;overflow:visible;pointer-events:none';
       const line = document.createElementNS(ns, 'path');
-      line.setAttribute('d', `M${p1[0]} ${p1[1]} L${p2[0]} ${p2[1]}`);
+      line.setAttribute('d', d);
       line.setAttribute('stroke', color);
       line.setAttribute('stroke-width', String(a.strokeWidth || 2));
       line.setAttribute('fill', 'none');
       line.setAttribute('marker-end', `url(#arw-${a.id})`);
+      const hit = document.createElementNS(ns, 'path');
+      hit.setAttribute('d', d);
+      hit.setAttribute('fill', 'none');
+      hit.setAttribute('stroke', 'transparent');
+      hit.setAttribute('stroke-width', '14');
+      hit.style.pointerEvents = 'stroke';
+      hit.style.cursor = 'pointer';
       const defs = document.createElementNS(ns, 'defs');
       const marker = document.createElementNS(ns, 'marker');
       marker.setAttribute('id', `arw-${a.id}`);
@@ -958,9 +1013,38 @@ export class Viewer {
       tip.setAttribute('fill', color);
       marker.append(tip);
       defs.append(marker);
-      svg2.append(defs, line);
+      svg2.append(defs, line, hit);
       el.append(svg2);
-      return el;
+    } else if (a.type === 'measure') {
+      el = h('div', { class: 'annot measure', style: { left: left + 'px', top: top + 'px', width: Math.max(2, w) + 'px', height: Math.max(2, hh) + 'px', pointerEvents: 'none' } });
+      const p1 = vp.convertToViewportPoint(a.points[0][0], a.points[0][1]);
+      const p2 = vp.convertToViewportPoint(a.points[1][0], a.points[1][1]);
+      const x1 = p1[0] - left, y1 = p1[1] - top, x2 = p2[0] - left, y2 = p2[1] - top;
+      const ns = 'http://www.w3.org/2000/svg';
+      const svg2 = document.createElementNS(ns, 'svg');
+      svg2.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;overflow:visible;pointer-events:none';
+      const len = Math.hypot(x2 - x1, y2 - y1) || 1;
+      const nx = (-(y2 - y1) / len) * 5, ny = ((x2 - x1) / len) * 5;
+      const d = `M${x1.toFixed(1)} ${y1.toFixed(1)} L${x2.toFixed(1)} ${y2.toFixed(1)} M${(x1 - nx).toFixed(1)} ${(y1 - ny).toFixed(1)} L${(x1 + nx).toFixed(1)} ${(y1 + ny).toFixed(1)} M${(x2 - nx).toFixed(1)} ${(y2 - ny).toFixed(1)} L${(x2 + nx).toFixed(1)} ${(y2 + ny).toFixed(1)}`;
+      const line = document.createElementNS(ns, 'path');
+      line.setAttribute('d', d);
+      line.setAttribute('stroke', color);
+      line.setAttribute('stroke-width', '1.6');
+      line.setAttribute('fill', 'none');
+      const hit = document.createElementNS(ns, 'path');
+      hit.setAttribute('d', `M${x1.toFixed(1)} ${y1.toFixed(1)} L${x2.toFixed(1)} ${y2.toFixed(1)}`);
+      hit.setAttribute('fill', 'none');
+      hit.setAttribute('stroke', 'transparent');
+      hit.setAttribute('stroke-width', '14');
+      hit.style.pointerEvents = 'stroke';
+      hit.style.cursor = 'pointer';
+      svg2.append(line, hit);
+      const unit = this.cb.getMeasureUnit?.() || a.unit || 'mm';
+      const m = calcMeasure(a.points[0], a.points[1], unit);
+      const badge = h('div', { class: 'measure-badge', text: m.label });
+      badge.style.left = ((x1 + x2) / 2) + 'px';
+      badge.style.top = ((y1 + y2) / 2) + 'px';
+      el.append(svg2, badge);
     } else {
       el = h('div', { class: 'annot', style: { left: left + 'px', top: top + 'px', width: w + 'px', height: hh + 'px' } });
     }
@@ -1102,4 +1186,20 @@ function mergeRects(rects) {
     }
   }
   return out;
+}
+
+export function calcMeasure(a, b, unit = 'mm') {
+  const dx = Math.abs(b[0] - a[0]);
+  const dy = Math.abs(b[1] - a[1]);
+  const distPt = Math.hypot(dx, dy);
+  const angle = Math.round((Math.atan2(b[1] - a[1], b[0] - a[0]) * 180 / Math.PI) * 10) / 10;
+  const factors = { pt: 1, in: 1 / 72, cm: 2.54 / 72, mm: 25.4 / 72 };
+  const f = factors[unit] || factors.mm;
+  const fmt = (v) => (unit === 'pt' ? (v * f).toFixed(1) : (v * f).toFixed(2));
+  return {
+    dx, dy, distPt, angle, unit,
+    dxLabel: `${fmt(dx)} ${unit}`,
+    dyLabel: `${fmt(dy)} ${unit}`,
+    label: `${fmt(distPt)} ${unit}`,
+  };
 }

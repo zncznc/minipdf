@@ -1,4 +1,4 @@
-# MiniPDF 1.0.2
+# MiniPDF 1.2.1
 
 一个把 Acrobat 那套工作流做出来的 PDF 桌面应用：**读、搜、注释、填表、签名、编排页面、真修订**。
 界面是 Electron + pdf.js 渲染 + pdf-lib 写回，所有处理在本机完成，文件不上传。
@@ -33,7 +33,7 @@
 ```bash
 npm install
 npm start                # 开发运行
-npm run dist             # 出安装包 → dist/minipdf_1.0.2_setup.exe
+npm run dist             # 出安装包 → dist/minipdf_1.2.1_setup.exe
 ```
 
 安装包 `npm run dist` 产物约 134 MB（Electron 自带 Chromium，装完 409 MB）。
@@ -77,7 +77,8 @@ npm run dist             # 出安装包 → dist/minipdf_1.0.2_setup.exe
 | 编辑正文（重排文字） | ❌ | PDF 没有回流概念；只做覆盖式添加文字/图片 |
 | 扫描与 OCR | ❌ | 没接 OCR 引擎，不假装能做 |
 | 加密/权限（AES） | ❌ | pdf-lib 不提供加密写入；宁可空着，也不做假密码壳 |
-| 测量工具 / 动作向导 / 比较文档 | ❌ | 未实现 |
+| 测量工具 | ✅ | 页面拖拽测距，支持 `mm / cm / in / pt` 实时换算并写入标准 `Line` 注释 |
+| 动作向导 / 比较文档 | ❌ | 未实现 |
 | 已有注释的再编辑 | 部分 | 会读出来列在「注释」面板并标注「文件内」；`MiniPDF` 自己写的可删，其他程序写的不支持删除 |
 
 ### 编辑（1.0.2：文字格式全了，也真的写进文件了）
@@ -140,7 +141,9 @@ MINIPDF_SCENE=savedview MINIPDF_SMOKE=build/shot.png npm start
 | `edit` | 文本框：点页面→出框→输入→保存 | 建框 1 个、输入后高度 51.5pt（3 行）、预览画布 4332 个墨点、退格不误删整框、图片/签名比例 4:1 与 3:1 不变形 |
 | `text-props` | 逐项改格式并读回 | 宋体 24pt：框高 19.8→67.4；颜色 `#e8453c` 读回 `(232,69,60)`；粗斜下划线生效；行距 2 → 框高 100；字距 4 → 同串 99.8→131.8；水平缩放 160% → 191.6；项目符号 / 旋转 90° 同步重绘 |
 | `text-save` | 改完存盘再读回 | 页面里 7883 个红色像素、1 个 Image XObject，重开后无编辑层残留 |
-| `img-props` | 图片：翻转 / 旋转 / 裁剪 | 水平翻转 `scaleX(-1)`；转 90° 后矩形 132×33 → 33×132（不拉扁）；裁掉左右各 25% 得 200×100、比例 2.0，左上角像素仍是原图蓝 |
+| `img-props` | 图片：翻转 / 旋转 / 裁剪 | 水平翻转 `scaleX(-1)`；转 90° 后矩形 132×33 → 33×132、输出位图 `100×400`；裁掉左右各 25% 得 200×100、比例 2.0，左上角像素仍是原图蓝 |
+| `measure` | 页面拖拽测距与写回 | 拖拽 180px 得 `50.27 mm`（142.49pt），标尺角标显示一致，写回标准 `Line` 注释 1 条 |
+| `acrobat-ext` | 椭圆 / 图章 / 水印页眉页脚 / 裁剪 | `Circle` 注释写回识别、`stampXObjects: 1`、水印页眉页脚 `3` 个 XObject、`CropBox` `595×842 → 555×782` |
 | `edit-clean` / `edit-saved` / `edit-zoom` | 空白区加字 → 存 → 重开 | 三行中文完整、行距 1.32 一致、300% 下清晰无裁切 |
 
 ---
@@ -184,7 +187,11 @@ app/css/app.css        双主题（浅色 / 深色），Acrobat 风格的画布�
 app/js/engine.mjs      pdf.js 封装：载入、页信息、渲染、文本层、挂件、书签、附件
 app/js/viewer.mjs      页面布局、懒渲染、缩放/旋转、选区→PDF 坐标、注释图层、表单图层、搜索高亮
 app/js/ops.mjs         pdf-lib 写操作：注释、表单、旋转/删除/移动/插入/提取/拆分、栅格化压缩与修订
-app/js/app.mjs         状态机与全部面板/菜单/弹窗/快捷键/自检钩子
+app/js/app.mjs         状态机、文档读写、页面操作与入口初始化
+app/js/menus.mjs       顶部菜单栏与弹出菜单控制
+app/js/panels.mjs      右侧格式/对象属性/测量工具面板
+app/js/bridge.mjs      Agent 桥（REA GUI 协议骨架）
+app/js/smoke.mjs       无头自检场景钩子（MINIPDF_SCENE）
 app/vendor/            pdf.js 4.10 运行资源（含 cmaps / standard_fonts）、pdf-lib 1.17 UMD
 tools/make-sample.mjs  生成带表格、图形、表单的 5 页样张
 tools/make-icon.mjs    纯 Node 画 PNG/ICO（无 canvas 依赖）

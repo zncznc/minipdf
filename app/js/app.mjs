@@ -6,7 +6,12 @@ import { icon } from './icons.mjs';
 import { loadPdf, getTextContent, renderPageOffscreen, getPageViewport } from './engine.mjs';
 import { Viewer } from './viewer.mjs';
 import * as ops from './ops.mjs';
+import { createMenuController } from './menus.mjs';
+import { createPanels } from './panels.mjs';
+import { registerBridge } from './bridge.mjs';
+import { registerSmoke } from './smoke.mjs';
 
+const APP_VERSION = '1.2.1';
 const P = window.minipdf;
 
 /* ────────────────────────────────────────────────────────────
@@ -31,6 +36,10 @@ const S = {
   suggestions: [],
   panelTool: null,
   barPinned: false,
+  measureUnit: 'mm',
+  lastMeasure: null,
+  strokeWidth: 2,
+  stampPreset: { label: '已批准', color: '#2fb344', withDate: true },
 };
 
 const PALETTE = ['#ffe14d', '#ff9f1a', '#e8453c', '#2fb344', '#1473e6', '#8e5bd8', '#111111'];
@@ -92,6 +101,13 @@ const viewer = new Viewer({
   getFontSize: () => S.fontSize || 12,
   getTextStyle: () => S.textStyle || ops.TEXT_STYLE_DEFAULT,
   getErase: () => S.eraseUnder !== false,
+  getStrokeWidth: () => S.strokeWidth || 2,
+  getStamp: () => S.stampPreset,
+  getMeasureUnit: () => S.measureUnit || 'mm',
+  onMeasure: (m) => {
+    S.lastMeasure = m;
+    if (S.panelTool === 'measure') openToolPanel('measure');
+  },
   onSelect: (id) => {
     const a = active?.annots.find((x) => x.id === id);
     if (a && a.type === 'textbox') {
@@ -107,300 +123,13 @@ const viewer = new Viewer({
   onEscape: () => setTool('select'),
 });
 
-/* ── 文字格式（对齐 Acrobat「编辑 PDF → 格式」） ───────────── */
-function selectedTextbox() {
-  const d = active;
-  if (!d) return null;
-  return d.annots.find((x) => x.id === viewer.selectedId && x.type === 'textbox') || null;
-}
-
-function textStyleOf(a) {
-  const out = { ...ops.TEXT_STYLE_DEFAULT };
-  if (a) for (const k of Object.keys(out)) if (a[k] !== undefined && a[k] !== null) out[k] = a[k];
-  return out;
-}
-
-/** 改样式：选中了就改对象并重排重绘，没选中就存成下次新建的默认值 */
-function applyTextStyle(patch) {
-  Object.assign(S.textStyle, patch);
-  if (patch.fontSize != null) S.fontSize = patch.fontSize;
-  const a = selectedTextbox();
-  if (a) {
-    Object.assign(a, patch);
-    markDirty();
-    viewer.syncTextboxHeights();
-    viewer.repaintTextBoxes();
+/* ── 格式与对象属性面板（由 panels.mjs 提供） ────────────────── */
+let _panels = null;
+function panels() {
+  if (!_panels) {
+    _panels = createPanels({ S, getActive, viewer, markDirty, pushSnapshot, reloadDoc, openToolPanel, modal, pickImage, deleteAnnot, setTool, toast });
   }
-  if (S.panelTool === 'textprops') openToolPanel('textprops');
-}
-
-function styleToggle(iconName, on, title, onclick) {
-  return h('button', {
-    class: 'chip icon-chip' + (on ? ' active' : ''), title,
-    html: icon(iconName, 16), onclick,
-  });
-}
-
-function styleNumber(label, key, { min, max, step, suffix = '' }) {
-  const st = textStyleOf(selectedTextbox());
-  const inp = h('input', { type: 'number', min: String(min), max: String(max), step: String(step), value: String(st[key]) });
-  inp.addEventListener('change', () => {
-    const v = clamp(Number(inp.value), min, max);
-    if (!Number.isFinite(v)) return;
-    inp.value = String(v);
-    applyTextStyle({ [key]: v });
-  });
-  return h('label', { class: 'fld' }, suffix ? `${label}（${suffix}）` : label, inp);
-}
-
-function buildTextPanel(body) {
-  const a = selectedTextbox();
-  const st = textStyleOf(a);
-  const page = a ? a.page : (viewer.currentPage || 1);
-  body.append(h('div', { class: 'tp-note' },
-    a ? h('span', {}, h('b', { text: '已选中文本框' }), ` · 第 ${page} 页`)
-      : h('span', { text: '未选中文本框：下面的设置会成为新建文本的默认样式' })));
-
-  const fontSel = h('select', { class: 'sel' });
-  for (const [val, label] of ops.FONT_CHOICES) {
-    const o = h('option', { value: val, text: label });
-    if (val === st.font) o.selected = true;
-    fontSel.append(o);
-  }
-  fontSel.addEventListener('change', () => applyTextStyle({ font: fontSel.value }));
-  body.append(h('label', { class: 'fld' }, '字体', fontSel));
-
-  const size = h('input', { type: 'number', min: '4', max: '200', step: '0.5', value: String(st.fontSize) });
-  size.addEventListener('change', () => {
-    const v = clamp(Number(size.value) || 12, 4, 200);
-    size.value = String(v);
-    applyTextStyle({ fontSize: v });
-  });
-  const chips = h('div', { class: 'chips' });
-  for (const n of [8, 10, 12, 14, 18, 24, 36]) {
-    chips.append(h('button', {
-      class: 'chip' + (Math.abs(st.fontSize - n) < 0.01 ? ' active' : ''), text: String(n),
-      onclick: () => applyTextStyle({ fontSize: n }),
-    }));
-  }
-  body.append(h('label', { class: 'fld' }, '字号（pt）', size), chips);
-
-  const col = h('input', { type: 'color', value: st.color, class: 'color-input' });
-  col.addEventListener('change', () => applyTextStyle({ color: col.value }));
-  const sw = h('div', { class: 'swatches' });
-  for (const c of ['#111111', '#ffffff', '#e8453c', '#ff9f1a', '#ffe14d', '#2fb344', '#1473e6', '#8e5bd8']) {
-    sw.append(h('button', {
-      class: 'sw' + (String(c).toLowerCase() === String(st.color).toLowerCase() ? ' active' : ''),
-      title: c, style: { background: c }, onclick: () => applyTextStyle({ color: c }),
-    }));
-  }
-  body.append(h('label', { class: 'fld' }, '文字颜色', col), sw);
-
-  body.append(h('div', { class: 'fld-label', text: '字形' }));
-  body.append(h('div', { class: 'chips' },
-    styleToggle('bold', st.bold, '加粗', () => applyTextStyle({ bold: !st.bold })),
-    styleToggle('italic', st.italic, '斜体', () => applyTextStyle({ italic: !st.italic })),
-    styleToggle('underline', st.underline, '下划线', () => applyTextStyle({ underline: !st.underline })),
-    styleToggle('superscript', st.script === 'sup', '上标', () => applyTextStyle({ script: st.script === 'sup' ? 'none' : 'sup' })),
-    styleToggle('subscript', st.script === 'sub', '下标', () => applyTextStyle({ script: st.script === 'sub' ? 'none' : 'sub' })),
-  ));
-  body.append(h('div', { class: 'chips', style: { marginTop: '6px' } },
-    h('button', { class: 'chip' + (st.list === 'bullet' ? ' active' : ''), text: '• 项目符号', onclick: () => applyTextStyle({ list: st.list === 'bullet' ? 'none' : 'bullet' }) }),
-    h('button', { class: 'chip' + (st.list === 'number' ? ' active' : ''), text: '1. 编号', onclick: () => applyTextStyle({ list: st.list === 'number' ? 'none' : 'number' }) }),
-  ));
-
-  body.append(h('div', { class: 'fld-label', text: '对齐' }));
-  body.append(h('div', { class: 'chips' },
-    styleToggle('alignLeft', st.align === 'left', '左对齐', () => applyTextStyle({ align: 'left' })),
-    styleToggle('alignCenter', st.align === 'center', '居中', () => applyTextStyle({ align: 'center' })),
-    styleToggle('alignRight', st.align === 'right', '右对齐', () => applyTextStyle({ align: 'right' })),
-    styleToggle('alignJustify', st.align === 'justify', '两端对齐', () => applyTextStyle({ align: 'justify' })),
-  ));
-
-  body.append(h('div', { class: 'hr' }));
-  body.append(styleNumber('行距', 'lineSpacing', { min: 0.6, max: 4, step: 0.05 }));
-  body.append(styleNumber('段间距', 'paraSpacing', { min: 0, max: 120, step: 1, suffix: 'pt' }));
-  body.append(styleNumber('字符间距', 'charSpacing', { min: -5, max: 40, step: 0.2, suffix: 'pt' }));
-  body.append(styleNumber('水平缩放', 'hScale', { min: 30, max: 300, step: 1, suffix: '%' }));
-  body.append(styleNumber('不透明度', 'opacity', { min: 0.05, max: 1, step: 0.05 }));
-
-  if (a) {
-    body.append(h('div', { class: 'hr' }));
-    body.append(h('div', { class: 'fld-label', text: '对象' }));
-    const wPt = Math.max(20, Math.round(a.rects[0][2] - a.rects[0][0]));
-    const wInp = h('input', { type: 'number', min: '20', max: '560', step: '5', value: String(wPt) });
-    wInp.addEventListener('change', () => {
-      const v = clamp(Number(wInp.value) || wPt, 20, 560);
-      a.rects[0][2] = Math.min(a.rects[0][0] + v, (active.pages[a.page - 1]?.w || 595) - 4);
-      markDirty();
-      viewer.syncTextboxHeights();
-      viewer.repaintTextBoxes();
-      openToolPanel('textprops');
-    });
-    body.append(h('label', { class: 'fld' }, '宽度（pt）', wInp));
-    body.append(h('div', { class: 'chips' },
-      styleToggle('flipH', a.flipH, '水平翻转', () => { a.flipH = !a.flipH; markDirty(); viewer.repaintTextBoxes(); openToolPanel('textprops'); }),
-      styleToggle('flipV', a.flipV, '垂直翻转', () => { a.flipV = !a.flipV; markDirty(); viewer.repaintTextBoxes(); openToolPanel('textprops'); }),
-      styleToggle('rotateCw', !!a.rotate, '旋转 90°（'+((a.rotate || 0))+'°）', () => { a.rotate = (((a.rotate || 0) + 90) % 360); markDirty(); viewer.repaintTextBoxes(); openToolPanel('textprops'); }),
-      styleToggle('front', false, '置于顶层', () => arrangeAnnot(a, 'front')),
-      styleToggle('back', false, '置于底层', () => arrangeAnnot(a, 'back')),
-    ));
-  }
-
-  body.append(h('div', { class: 'hr' }));
-  body.append(h('p', { class: 'muted', style: { fontSize: '11.5px' }, text: '文字以高质量位图写进页面，中文不会掉字；改样式后立即重排，保存时按当前设置烘进文件。' }));
-}
-
-function arrangeAnnot(a, where) {
-  const d = active;
-  if (!d) return;
-  pushSnapshot();
-  const i = d.annots.indexOf(a);
-  if (i < 0) return;
-  d.annots.splice(i, 1);
-  if (where === 'front') d.annots.push(a); else d.annots.unshift(a);
-  markDirty();
-  viewer.renderAnnotations();
-  openToolPanel(a.type === 'textbox' ? 'textprops' : 'objprops');
-}
-
-/* ── 图片 / 签名对象：翻转、旋转、裁剪、替换（对齐 Acrobat 的「编辑图像」）── */
-function selectedRaster() {
-  const d = active;
-  if (!d) return null;
-  return d.annots.find((x) => x.id === viewer.selectedId && (x.type === 'image' || x.type === 'sign')) || null;
-}
-
-/** 转 90° 时把矩形宽高换过来，不然图会被拉扁 */
-function rotateRaster(a, deg) {
-  const r = a.rects[0];
-  const before = ((a.rotate || 0) / 90) % 2 === 1;
-  a.rotate = ((((a.rotate || 0) + deg) % 360) + 360) % 360;
-  const after = (a.rotate / 90) % 2 === 1;
-  if (before !== after) {
-    const cx = (r[0] + r[2]) / 2, cy = (r[1] + r[3]) / 2;
-    const w = r[2] - r[0], hh = r[3] - r[1];
-    const pw = active.pages[a.page - 1]?.w || 595;
-    const ph = active.pages[a.page - 1]?.h || 842;
-    let x1 = cx - hh / 2, x2 = cx + hh / 2, y1 = cy - w / 2, y2 = cy + w / 2;
-    if (x1 < 2) { x2 += 2 - x1; x1 = 2; }
-    if (x2 > pw - 2) { x1 -= x2 - (pw - 2); x2 = pw - 2; }
-    if (y1 < 2) { y2 += 2 - y1; y1 = 2; }
-    if (y2 > ph - 2) { y1 -= y2 - (ph - 2); y2 = ph - 2; }
-    r[0] = x1; r[1] = y1; r[2] = x2; r[3] = y2;
-  }
-  a.updated = Date.now();
-}
-
-async function cropModal(a) {
-  const body = h('div', { class: 'crop-wrap' });
-  const imgWrap = h('div', { class: 'crop-stage' });
-  const img = h('img', { src: a.dataUrl, class: 'crop-img' });
-  const sh = {
-    t: h('div', { class: 'crop-shade' }), b: h('div', { class: 'crop-shade' }),
-    l: h('div', { class: 'crop-shade' }), r: h('div', { class: 'crop-shade' }),
-  };
-  imgWrap.append(img, sh.t, sh.b, sh.l, sh.r);
-  const inputs = {};
-  const rows = h('div', { class: 'crop-rows' });
-  for (const [k, label] of [['l', '左'], ['r', '右'], ['t', '上'], ['b', '下']]) {
-    const inp = h('input', { type: 'number', min: '0', max: '45', step: '1', value: '0' });
-    inputs[k] = inp;
-    rows.append(h('label', { class: 'fld' }, `裁掉${label}（%）`, inp));
-  }
-  const sync = () => {
-    const v = (k) => Math.min(45, Math.max(0, Number(inputs[k].value) || 0));
-    const l = v('l'), r = v('r'), t = v('t'), b = v('b');
-    sh.t.style.cssText = `left:0;right:0;top:0;height:${t}%`;
-    sh.b.style.cssText = `left:0;right:0;bottom:0;height:${b}%`;
-    sh.l.style.cssText = `left:0;top:${t}%;bottom:${b}%;width:${l}%`;
-    sh.r.style.cssText = `right:0;top:${t}%;bottom:${b}%;width:${r}%`;
-  };
-  for (const inp of Object.values(inputs)) inp.addEventListener('input', sync);
-  body.append(imgWrap, rows);
-  const frac = await modal({
-    title: '裁剪图像',
-    iconName: 'crop',
-    wide: true,
-    body,
-    actions: [{ label: '取消', value: null }, { label: '应用裁剪', primary: true, value: 'ok' }],
-    onMount: () => { sync(); setTimeout(() => inputs.l.focus(), 30); },
-    collect: () => ({
-      l: Math.min(45, Math.max(0, Number(inputs.l.value) || 0)) / 100,
-      r: Math.min(45, Math.max(0, Number(inputs.r.value) || 0)) / 100,
-      t: Math.min(45, Math.max(0, Number(inputs.t.value) || 0)) / 100,
-      b: Math.min(45, Math.max(0, Number(inputs.b.value) || 0)) / 100,
-    }),
-  });
-  return frac;
-}
-
-async function applyCrop(a) {
-  const frac = await cropModal(a);
-  if (!frac || (!frac.l && !frac.r && !frac.t && !frac.b)) return;
-  pushSnapshot();
-  const res = await ops.cropRaster(a.dataUrl, frac);
-  const r = a.rects[0];
-  const w = r[2] - r[0];
-  a.dataUrl = res.dataUrl;
-  r[1] = r[3] - Math.max(6, w / res.ratio);
-  markDirty();
-  viewer.renderAnnotations();
-  openToolPanel('objprops');
-  toast('已裁剪');
-}
-
-async function replaceRaster(a) {
-  const im = await pickImage();
-  if (!im) return;
-  pushSnapshot();
-  a.dataUrl = im;
-  const r = a.rects[0];
-  const w = r[2] - r[0];
-  r[1] = r[3] - Math.max(6, w / (S.assetRatio || 2.6));
-  markDirty();
-  viewer.renderAnnotations();
-  openToolPanel('objprops');
-  toast('已替换图像');
-}
-
-function buildObjPanel(body) {
-  const a = selectedRaster();
-  body.append(h('div', { class: 'tp-note' },
-    a ? h('span', {}, h('b', { text: a.type === 'sign' ? '已选中签名' : '已选中图片' }), ` · 第 ${a.page} 页`)
-      : h('span', { text: '未选中图片或签名：先在页面上点一张' })));
-  if (!a) {
-    body.append(h('p', { class: 'muted', text: '选中后可以翻转、旋转、裁剪、替换，以及调整层次。' }));
-    return;
-  }
-  const r = a.rects[0];
-  const wPt = Math.round(r[2] - r[0]);
-  const hPt = Math.round(r[3] - r[1]);
-  body.append(h('p', { class: 'muted', style: { fontSize: '11.5px' }, text: `当前 ${wPt} × ${hPt} pt，旋转 ${Math.round(a.rotate || 0)}°` }));
-  body.append(h('div', { class: 'chips' },
-    styleToggle('flipH', a.flipH, '水平翻转', () => { a.flipH = !a.flipH; markDirty(); viewer.renderAnnotations(); openToolPanel('objprops'); }),
-    styleToggle('flipV', a.flipV, '垂直翻转', () => { a.flipV = !a.flipV; markDirty(); viewer.renderAnnotations(); openToolPanel('objprops'); }),
-    styleToggle('rotateCw', !!a.rotate, `旋转 90°（当前 ${Math.round(a.rotate || 0)}°）`, () => {
-      pushSnapshot();
-      rotateRaster(a, 90);
-      markDirty();
-      viewer.renderAnnotations();
-      openToolPanel('objprops');
-    }),
-  ));
-  body.append(h('div', { class: 'chips', style: { marginTop: '6px' } },
-    h('button', { class: 'btn small', text: '裁剪…', onclick: () => applyCrop(a) }),
-    h('button', { class: 'btn small', text: '替换图像…', onclick: () => replaceRaster(a) }),
-  ));
-  body.append(h('div', { class: 'hr' }));
-  body.append(h('div', { class: 'fld-label', text: '层次' }));
-  body.append(h('div', { class: 'chips' },
-    styleToggle('front', false, '置于顶层', () => arrangeAnnot(a, 'front')),
-    styleToggle('back', false, '置于底层', () => arrangeAnnot(a, 'back')),
-  ));
-  body.append(h('div', { class: 'row', style: { marginTop: '10px' } },
-    h('button', { class: 'btn small danger', text: '删除这张图', onclick: () => deleteAnnot(a.id) }),
-  ));
+  return _panels;
 }
 
 /* ────────────────────────────────────────────────────────────
@@ -412,7 +141,7 @@ Object.defineProperty(globalThis, 'active', { get: getActive, configurable: true
 function labelOf(tool) {
   return ({
     highlight: '高亮', underline: '下划线', strikeout: '删除线', note: '便签', textbox: '文本框',
-    ink: '手绘', rect: '矩形', arrow: '箭头', sign: '签名', image: '图片', redact: '修订',
+    ink: '手绘', rect: '矩形', circle: '椭圆', arrow: '箭头', measure: '测距', stamp: '图章', sign: '签名', image: '图片', redact: '修订',
   })[tool] || '注释';
 }
 
@@ -1231,7 +960,9 @@ function renderAnnotBar() {
     ['annotate', 'textbox', '文本框'],
     ['annotate', 'ink', '手绘'],
     ['annotate', 'rect', '矩形'],
+    ['annotate', 'circle', '椭圆'],
     ['annotate', 'arrow', '箭头'],
+    ['stamp', 'stamp', '图章'],
     ['annotate', 'sign', '签名'],
   ];
   bar.replaceChildren();
@@ -1272,6 +1003,9 @@ const TOOL_LIST = [
   ['insert', 'extract', '插入 / 提取', '从别的 PDF 拼页'],
   ['split', 'split', '拆分', '按固定页数拆成多份'],
   ['props', 'info', '文档属性', '元数据与页尺寸'],
+  ['stamp', 'stamp', '图章', '已批准 / 机密 / 草稿 / 自定义'],
+  ['watermark', 'watermark', '水印 / 页眉页脚', '文字水印与自动页码'],
+  ['measure', 'ruler', '测量', '拖拽测距（mm/cm/in/pt）'],
   ['protect', 'lock', '保护', '加密（未实现）'],
 ];
 
@@ -1318,18 +1052,32 @@ function openToolPanel(key) {
   const d = active;
 
   if (key === 'textprops') {
-    buildTextPanel(body);
+    panels().buildTextPanel(body);
   } else if (key === 'objprops') {
-    buildObjPanel(body);
+    panels().buildObjPanel(body);
+  } else if (key === 'measure') {
+    panels().buildMeasurePanel(body);
+  } else if (key === 'stamp') {
+    panels().buildStampPanel(body);
+  } else if (key === 'watermark') {
+    panels().buildWatermarkPanel(body);
   } else if (key === 'annotate') {
     body.append(h('p', { text: '选一种注释工具，然后在页面上操作。选中文本后点高亮会自动吸附到文字行。' }));
     const chips = h('div', { class: 'chips' });
-    for (const [t, name] of [['highlight', '高亮'], ['underline', '下划线'], ['strikeout', '删除线'], ['note', '便签'], ['textbox', '文本框'], ['ink', '手绘'], ['rect', '矩形'], ['arrow', '箭头'], ['select', '选择']]) {
+    for (const [t, name] of [['highlight', '高亮'], ['underline', '下划线'], ['strikeout', '删除线'], ['note', '便签'], ['textbox', '文本框'], ['ink', '手绘'], ['rect', '矩形'], ['circle', '椭圆'], ['arrow', '箭头'], ['stamp', '图章'], ['select', '选择']]) {
       chips.append(h('button', { class: 'chip' + (S.tool === t ? ' active' : ''), text: name, onclick: () => setTool(t) }));
     }
     body.append(chips);
     body.append(h('div', { class: 'hr' }));
     body.append(h('div', { class: 'field' }, h('span', { text: '颜色' }), colorSwatches()));
+    const swChips = h('div', { class: 'chips' });
+    for (const w of [1, 2, 4, 6]) {
+      swChips.append(h('button', {
+        class: 'chip' + (S.strokeWidth === w ? ' active' : ''), text: `${w}pt`,
+        onclick: () => { S.strokeWidth = w; openToolPanel('annotate'); },
+      }));
+    }
+    body.append(h('label', { class: 'fld' }, '线条粗细', swChips));
     body.append(h('p', { class: 'muted', text: '提示：高亮 / 下划线 / 删除线 会写成标准 PDF 注释；文本框与签名会栅格化后写入页面内容，保证中文与打印效果一致。' }));
   } else if (key === 'organize') {
     body.append(h('p', { text: '在左侧缩略图里勾选页面，或用 Ctrl / Shift 多选，然后执行操作。也可以拖动缩略图直接改顺序。' }));
@@ -1352,6 +1100,10 @@ function openToolPanel(key) {
     body.append(h('div', { class: 'row' },
       h('button', { class: 'btn small', text: '提取所选为新文件', onclick: extractSelected }),
       h('button', { class: 'btn small', text: '插入 PDF…', onclick: insertPdf }),
+    ));
+    body.append(h('div', { class: 'row' },
+      h('button', { class: 'btn small', text: '裁剪页面…', onclick: cropPagesPrompt }),
+      h('button', { class: 'btn small', text: '替换当前页…', onclick: replaceCurrentPage }),
     ));
     body.append(h('p', { class: 'muted', text: '这些操作会直接重写 PDF 页面树，可用 Ctrl+Z 撤销（会话内保留 12 步）。' }));
   } else if (key === 'fill') {
@@ -1551,6 +1303,53 @@ async function deleteSelected(currentOnly = false) {
     await reloadDoc(d);
     toast(`已删除 ${idx.length} 页`, 'ok');
   } catch (e) { toast('删除失败：' + e.message, 'err'); }
+}
+
+async function replaceCurrentPage() {
+  const d = active;
+  if (!d) return;
+  const files = await P.openPdf({ title: '选择用于替换当前页的 PDF' });
+  if (!files || !files.length) return;
+  try {
+    pushSnapshot();
+    const cur = viewer.currentIndex();
+    d.bytes = await ops.replacePage(d.bytes, cur, new Uint8Array(files[0].data), 0);
+    d.dirty = true;
+    await reloadDoc(d);
+    viewer.goToPage(cur + 1, { instant: true });
+    toast(`已替换第 ${cur + 1} 页`, 'ok');
+  } catch (e) { toast('替换失败：' + e.message, 'err'); }
+}
+
+async function cropPagesPrompt() {
+  const d = active;
+  if (!d) return;
+  const idx = S.selectedPages.size ? [...S.selectedPages] : [viewer.currentIndex()];
+  const inputs = {};
+  const rows = h('div', { class: 'crop-rows' });
+  for (const [k, label] of [['l', '左'], ['r', '右'], ['t', '上'], ['b', '下']]) {
+    const inp = h('input', { type: 'number', min: '0', max: '300', step: '2', value: '18' });
+    inputs[k] = inp;
+    rows.append(h('label', { class: 'fld' }, `${label}边距裁掉（pt）`, inp));
+  }
+  const m = await modal({
+    title: `裁剪页面（共 ${idx.length} 页）`,
+    iconName: 'crop',
+    body: rows,
+    actions: [{ label: '取消', value: null }, { label: '应用裁剪', value: 'ok', primary: true }],
+    collect: () => ({
+      l: Number(inputs.l.value) || 0, r: Number(inputs.r.value) || 0,
+      t: Number(inputs.t.value) || 0, b: Number(inputs.b.value) || 0,
+    }),
+  });
+  if (!m) return;
+  try {
+    pushSnapshot();
+    d.bytes = await ops.cropPdfPages(d.bytes, idx, m);
+    d.dirty = true;
+    await reloadDoc(d);
+    toast(`已裁剪 ${idx.length} 页`, 'ok');
+  } catch (e) { toast('裁剪失败：' + e.message, 'err'); }
 }
 
 async function extractSelected() {
@@ -1863,75 +1662,8 @@ function signatureModal() {
 }
 
 /* ────────────────────────────────────────────────────────────
-   菜单
+   菜单（由 menus.mjs 提供）
    ──────────────────────────────────────────────────────────── */
-const MENUS = [
-  ['文件', [
-    ['打开…', 'Ctrl+O', 'open', 'open'],
-    ['保存', 'Ctrl+S', 'save', 'save'],
-    ['另存为…', 'Ctrl+Shift+S', 'save', 'saveAs'],
-    '-',
-    ['导出图片…', '', 'image', 'exportImages'],
-    ['导出文本…', '', 'text', 'exportText'],
-    ['打印…', 'Ctrl+P', 'print', 'print'],
-    '-',
-    ['文档属性', 'Ctrl+D', 'info', 'props'],
-    ['关闭标签', 'Ctrl+W', 'close', 'closeTab'],
-    '-',
-    ['退出', 'Alt+F4', 'external', 'quit'],
-  ]],
-  ['编辑', [
-    ['撤销', 'Ctrl+Z', 'undo', 'undo'],
-    ['重做', 'Ctrl+Y', 'redo', 'redo'],
-    '-',
-    ['查找', 'Ctrl+F', 'search', 'search'],
-    ['全选页面', '', 'selectAll', 'selectAllPages'],
-  ]],
-  ['视图', [
-    ['适合宽度', 'Ctrl+2', 'fitWidth', 'fitWidth'],
-    ['适合页面', 'Ctrl+1', 'fitPage', 'fitPage'],
-    ['实际大小', 'Ctrl+0', 'fit', 'actualSize'],
-    '-',
-    ['放大', 'Ctrl+=', 'zoomIn', 'zoomIn'],
-    ['缩小', 'Ctrl+-', 'zoomOut', 'zoomOut'],
-    '-',
-    ['向右旋转视图', 'Ctrl+]', 'rotateCw', 'rotateView'],
-    ['演示模式', 'F11', 'presentation', 'present'],
-    ['切换主题', '', 'moon', 'theme'],
-    ['工具面板', '', 'panelRight', 'toggleTools'],
-  ]],
-  ['文档', [
-    ['旋转所选页 +90°', '', 'rotateCw', 'rotatePage'],
-    ['删除所选页', '', 'trash', 'deletePage'],
-    ['提取所选页…', '', 'extract', 'extractPages'],
-    ['插入 PDF…', '', 'merge', 'insertPdf'],
-    '-',
-    ['压缩 / 优化…', '', 'compress', 'toolCompress'],
-    ['应用修订…', '', 'redact', 'toolRedact'],
-  ]],
-  ['注释', [
-    ['高亮', '', 'highlight', 'toolHighlight'],
-    ['下划线', '', 'underline', 'toolUnderline'],
-    ['删除线', '', 'strike', 'toolStrike'],
-    ['便签', '', 'note', 'toolNote'],
-    ['文本框', '', 'text', 'toolText'],
-    ['手绘', '', 'pen', 'toolInk'],
-    ['签名…', '', 'signature', 'toolSign'],
-  ]],
-  ['工具', [
-    ['所有工具', '', 'tools', 'allTools'],
-    ['合并文件…', '', 'merge', 'toolMerge'],
-    ['填写和签名', '', 'form', 'toolFill'],
-    ['导出', '', 'download', 'toolExport'],
-    ['优化 PDF', '', 'compress', 'toolCompress'],
-    ['保护（未实现）', '', 'lock', 'toolProtect'],
-  ]],
-  ['帮助', [
-    ['键盘快捷键', '', 'keyboard', 'shortcuts'],
-    ['关于 MiniPDF', '', 'info', 'about'],
-  ]],
-];
-
 const ACTIONS = {
   open: openDialog,
   save: () => saveDoc(),
@@ -1963,11 +1695,15 @@ const ACTIONS = {
   toolStrike: () => setTool('strikeout'),
   toolNote: () => handleToolButton('note'),
   toolText: () => handleToolButton('textbox'),
+  toolCircle: () => setTool('circle'),
+  toolStamp: () => { openToolPanel('stamp'); setTool('stamp'); },
   toolInk: () => setTool('ink'),
   toolSign: () => handleToolButton('sign'),
   allTools: () => openToolPanel(null),
   toolMerge: () => openToolPanel('merge'),
   toolFill: () => openToolPanel('fill'),
+  toolMeasure: () => { openToolPanel('measure'); setTool('measure'); },
+  toolWatermark: () => openToolPanel('watermark'),
   toolExport: () => openToolPanel('export'),
   toolProtect: () => openToolPanel('protect'),
   'zoom-menu': () => {
@@ -2000,64 +1736,7 @@ const ACTIONS = {
   about: showAbout,
 };
 
-function buildMenubar() {
-  const bar = $('#menubar');
-  bar.replaceChildren();
-  for (const [name, items] of MENUS) {
-    const btn = h('button', { class: 'menu-btn', text: name });
-    btn.addEventListener('mousedown', (e) => {
-      e.preventDefault();
-      openMenu(btn, items);
-    });
-    bar.append(btn);
-  }
-}
-
-let openMenuEl = null;
-function openMenu(anchor, items) {
-  closeMenu();
-  const r = anchor.getBoundingClientRect();
-  const menu = h('div', { class: 'menu' });
-  const rects = [];
-  for (const it of items) {
-    if (it === '-') {
-      menu.append(h('div', { class: 'menu-sep' }));
-      continue;
-    }
-    const [label, sc, ic, act] = it;
-    const disabled = ['save', 'saveAs', 'print', 'exportImages', 'exportText', 'props', 'closeTab', 'undo', 'redo', 'fitWidth', 'fitPage', 'actualSize', 'zoomIn', 'zoomOut', 'rotateView', 'rotatePage', 'deletePage', 'extractPages', 'insertPdf'].includes(act) && !active;
-    menu.append(h('button', {
-      class: 'menu-item' + (disabled ? ' disabled' : ''),
-      onclick: () => { closeMenu(); ACTIONS[act] && ACTIONS[act](); },
-    },
-      h('span', { html: icon(ic, 16) }),
-      h('span', { text: label }),
-      sc ? h('span', { class: 'sc', text: sc }) : null,
-    ));
-  }
-  menu.style.visibility = 'hidden';
-  $('#overlayRoot').append(menu);
-  const mw = menu.offsetWidth, mh = menu.offsetHeight;
-  menu.style.left = Math.min(r.left, window.innerWidth - mw - 8) + 'px';
-  menu.style.top = Math.min(r.bottom + 2, window.innerHeight - mh - 8) + 'px';
-  menu.style.visibility = '';
-  anchor.classList.add('open');
-  openMenuEl = { menu, anchor };
-  setTimeout(() => document.addEventListener('mousedown', outside, true), 0);
-}
-
-function outside(e) {
-  if (!openMenuEl) return;
-  if (openMenuEl.menu.contains(e.target) || openMenuEl.anchor.contains(e.target)) return;
-  closeMenu();
-}
-function closeMenu() {
-  if (!openMenuEl) return;
-  openMenuEl.menu.remove();
-  openMenuEl.anchor.classList.remove('open');
-  openMenuEl = null;
-  document.removeEventListener('mousedown', outside, true);
-}
+const { buildMenubar, openMenu } = createMenuController({ actions: ACTIONS, getActive });
 
 /* ────────────────────────────────────────────────────────────
    主题 / 演示 / 面板
@@ -2116,7 +1795,7 @@ async function showAbout() {
     title: '关于 MiniPDF',
     iconName: 'info',
     body: h('div', {},
-      h('p', { html: '<b>MiniPDF 1.0.2</b> — 用同一套界面复刻 Acrobat 的阅读、注释、页面编排与填写签名工作流。' }),
+      h('p', { html: `<b>MiniPDF ${APP_VERSION}</b> — 用同一套界面复刻 Acrobat 的阅读、注释、页面编排与填写签名工作流。` }),
       h('p', { class: 'muted', text: `Electron ${info.electron} · Chromium ${info.chrome} · pdf.js 4.10 · pdf-lib 1.17` }),
       h('p', { class: 'muted', text: 'PDF 渲染由 pdf.js 完成，写回由 pdf-lib 完成；所有处理都在本机。' }),
       h('p', { class: 'muted', text: `Agent 桥：http://127.0.0.1:${info.bridgePort || 7857}/current_view` }),
@@ -2213,7 +1892,7 @@ function bindUI() {
   }, 520));
 
   $('#clearRecent').addEventListener('click', async () => { await P.recentClear(); renderRecent(); });
-  $('#appVer').textContent = 'MiniPDF 1.0.2 · pdf.js + pdf-lib';
+  $('#appVer').textContent = `MiniPDF ${APP_VERSION} · pdf.js + pdf-lib`;
 
   // 拖放文件
   let dragDepth = 0;
@@ -2247,13 +1926,15 @@ function bindUI() {
     }
     const mod = e.ctrlKey || e.metaKey;
     const k = e.key.toLowerCase();
+    const typing = e.target.matches('input, textarea, [contenteditable]');
     if (mod && k === 'o') { e.preventDefault(); openDialog(); }
     else if (mod && k === 's') { e.preventDefault(); e.shiftKey ? saveDoc({ as: true }) : saveDoc(); }
     else if (mod && k === 'w') { e.preventDefault(); active && closeDoc(active.id); }
     else if (mod && k === 'p') { e.preventDefault(); printDoc(); }
+    else if (mod && k === 'd') { e.preventDefault(); if (active) ACTIONS.props(); }
     else if (mod && k === 'f') { e.preventDefault(); $('#quickSearch').focus(); $('#quickSearch').select(); }
-    else if (mod && k === 'z') { e.preventDefault(); undo(); }
-    else if (mod && k === 'y') { e.preventDefault(); redo(); }
+    else if (mod && k === 'z' && !typing) { e.preventDefault(); undo(); }
+    else if (mod && k === 'y' && !typing) { e.preventDefault(); redo(); }
     else if (mod && (k === '=' || k === '+')) { e.preventDefault(); viewer.zoomBy(1.2); }
     else if (mod && k === '-') { e.preventDefault(); viewer.zoomBy(1 / 1.2); }
     else if (mod && k === '0') { e.preventDefault(); viewer.applyScale('custom', 1, { keepAnchor: true }); }
@@ -2294,800 +1975,6 @@ function updateStatus() {
 }
 
 /* ────────────────────────────────────────────────────────────
-   Agent 桥（REA GUI 协议骨架）
-   ──────────────────────────────────────────────────────────── */
-function bridgeCurrentView() {
-  const d = active;
-  return {
-    app: 'MiniPDF',
-    document: d ? { name: d.name, path: d.path, pages: d.numPages, dirty: d.dirty, saved: !!d.path } : null,
-    page: d ? viewer.currentIndex() + 1 : null,
-    zoom: Math.round(viewer.scale * 100) / 100,
-    tool: S.tool,
-    panel: S.sidePanel,
-    selection: viewer.selectedId ? d.annots.find((a) => a.id === viewer.selectedId) || null : null,
-    annotations: d ? d.annots.length : 0,
-    redactions: d ? d.redacts.length : 0,
-    toolPanel: S.panelTool,
-  };
-}
-
-function registerBridge() {
-  P.onBridgeCall(async ({ id, tool, args }) => {
-    try {
-      let result;
-      if (tool === 'current_view') {
-        result = bridgeCurrentView();
-      } else if (tool === 'open_target') {
-        const d = active;
-        if (!d) throw new Error('没有打开的文档');
-        const page = clamp(Number(args.page) || 1, 1, d.numPages);
-        if (args.rect) await viewer.scrollToRect(page, args.rect);
-        else viewer.goToPage(page);
-        if (args.annotId) {
-          viewer.selectedId = args.annotId;
-          viewer.renderAnnotations();
-        }
-        result = `已切到第 ${page} 页`;
-      } else if (tool === 'set_view') {
-        if (args.panel) { S.sidePanel = args.panel; S.sideOpen = true; $('#sidebar').classList.remove('collapsed'); renderSidebar(); }
-        if (args.zoom === 'fit-width') viewer.applyScale('fit-width', 0, { keepAnchor: true });
-        else if (args.zoom === 'fit-page') viewer.applyScale('fit-page', 0, { keepAnchor: true });
-        else if (Number(args.zoom)) viewer.applyScale('custom', Number(args.zoom), { keepAnchor: true });
-        if (args.tool) setTool(args.tool);
-        if (args.theme) { S.theme = args.theme; applyTheme(); }
-        result = `视图已更新：${JSON.stringify(bridgeCurrentView())}`;
-      } else if (tool === 'annotate') {
-        const d = active;
-        if (!d) throw new Error('没有打开的文档');
-        const page = clamp(Number(args.page) || viewer.currentIndex() + 1, 1, d.numPages);
-        const rect = args.rect || [72, 72, 260, 100];
-        const a = createAnnot({
-          page, type: args.type || 'note', rects: [rect],
-          color: args.color || S.color, content: args.content || '',
-          points: args.points || null, strokeWidth: args.strokeWidth || 2,
-        });
-        result = { ok: true, id: a.id, page, note: '已在页面写入注释，Ctrl+S 才会落盘' };
-      } else if (tool === 'propose_patch') {
-        S.suggestions.push({ text: args.text || '', ts: Date.now() });
-        toast('Agent 建议了一条改动（未应用）');
-        result = { ok: true, applied: false, note: '建议已记录，等待用户在界面确认' };
-      } else {
-        throw new Error(`不支持的工具 ${tool}`);
-      }
-      P.bridgeResult({ id, ok: true, result });
-    } catch (err) {
-      P.bridgeResult({ id, ok: false, error: err.message });
-    }
-  });
-  P.bridgeReady();
-}
-
-/* ────────────────────────────────────────────────────────────
-   自检钩子
-   ──────────────────────────────────────────────────────────── */
-/* 预览 canvas 上的墨量：非透明像素数，用来证明「真的画上去了」 */
-function canvasInk(cv) {
-  if (!cv || !cv.width || !cv.height) return 0;
-  const ctx = cv.getContext('2d');
-  const d = ctx.getImageData(0, 0, cv.width, cv.height).data;
-  let n = 0;
-  for (let i = 3; i < d.length; i += 4) if (d[i] > 24) n++;
-  return n;
-}
-
-/* 这张 canvas 的主要颜色（取墨色平均），用来验证「颜色真的换了」 */
-function canvasInkColor(cv) {
-  if (!cv || !cv.width || !cv.height) return null;
-  const d = cv.getContext('2d').getImageData(0, 0, cv.width, cv.height).data;
-  let r = 0, g = 0, b = 0, n = 0;
-  for (let i = 0; i < d.length; i += 4) {
-    if (d[i + 3] < 200) continue;
-    r += d[i]; g += d[i + 1]; b += d[i + 2]; n++;
-  }
-  if (!n) return null;
-  return [Math.round(r / n), Math.round(g / n), Math.round(b / n)];
-}
-
-window.__minipdfSmoke = async (scene = 'read') => {
-  const out = { scene, steps: [] };
-  try {
-    if (scene !== 'welcome' && scene !== 'startup') {
-      const res = await fetch('/samples/sample.pdf');
-      const buf = new Uint8Array(await res.arrayBuffer());
-      const doc = await openFromBytes(buf, { name: 'sample.pdf' });
-      if (!doc) throw new Error('open failed: ' + (window.__lastOpenError || 'unknown'));
-      out.steps.push('open');
-      await new Promise((r) => setTimeout(r, 1200));
-    }
-
-    if (scene === 'search') {
-      S.sidePanel = 'search';
-      S.sideOpen = true;
-      $('#sidebar').classList.remove('collapsed');
-      await runSearch('render', false);
-      out.steps.push('search');
-      await new Promise((r) => setTimeout(r, 700));
-    } else if (scene === 'comments') {
-      S.silentNote = true;
-      createAnnot({ page: 1, type: 'highlight', rects: [[72, 640, 520, 655]], color: '#ffe14d', content: '重点：这段说明文字层与命中矩形' });
-      createAnnot({ page: 1, type: 'note', rects: [[72, 560, 92, 580]], color: '#ff9f1a', content: '这里应该加一个脚注' });
-      createAnnot({ page: 1, type: 'underline', rects: [[72, 470, 470, 483]], color: '#e8453c', content: '' });
-      createAnnot({ page: 1, type: 'rect', rects: [[72, 380, 300, 440]], color: '#1473e6', content: '' });
-      S.sidePanel = 'comments';
-      S.sideOpen = true;
-      $('#sidebar').classList.remove('collapsed');
-      renderSidebar();
-      viewer.renderAnnotations();
-      out.steps.push('comments');
-      S.silentNote = false;
-      await new Promise((r) => setTimeout(r, 500));
-    } else if (scene === 'organize') {
-      S.organize = true;
-      S.sidePanel = 'thumbs';
-      S.sideOpen = true;
-      $('#sidebar').classList.remove('collapsed');
-      S.selectedPages.add(1);
-      S.selectedPages.add(2);
-      renderSidebar();
-      openToolPanel('organize');
-      out.steps.push('organize');
-      await new Promise((r) => setTimeout(r, 500));
-    } else if (scene === 'signature') {
-      signatureModal();
-      out.steps.push('signature');
-      await new Promise((r) => setTimeout(r, 500));
-    } else if (scene === 'zoom') {
-      viewer.applyScale('custom', 2, { keepAnchor: true });
-      out.steps.push('zoom');
-      await new Promise((r) => setTimeout(r, 900));
-    } else if (scene === 'note-modal') {
-      S.tool = 'note';
-      const pending = promptNote({ id: 'demo', page: 1, type: 'note', rects: [[72, 560, 92, 580]] });
-      // 无头环境里自己把对话框填完，否则会一直等
-      await new Promise((r) => setTimeout(r, 320));
-      const ta = document.querySelector('.modal textarea');
-      out.modalOpen = !!ta;
-      if (ta) {
-        ta.value = '自动填写：这句话来自自检脚本';
-        ta.dispatchEvent(new Event('input', { bubbles: true }));
-      }
-      const ok = Array.from(document.querySelectorAll('.modal-foot .btn')).find((b) => b.classList.contains('primary'));
-      if (ok) ok.click();
-      await pending;
-      await new Promise((r) => setTimeout(r, 200));
-      out.noteContent = active.annots.find((a) => a.type === 'note')?.content || null;
-      out.steps.push('note');
-    } else if (scene === 'select') {
-      const spans = Array.from(document.querySelectorAll('.page .textLayer span')).filter((x) => x.textContent.trim().length > 3);
-      out.spans = spans.length;
-      if (spans.length >= 3) {
-        const range = document.createRange();
-        range.setStart(spans[2].firstChild, 0);
-        range.setEnd(spans[4].firstChild, spans[4].textContent.length);
-        const sel = window.getSelection();
-        sel.removeAllRanges();
-        sel.addRange(range);
-        viewer.setTool('highlight');
-        const selInfo = window.getSelection();
-        out.selText = selInfo.toString().slice(0, 40);
-        out.selRects = selInfo.rangeCount ? Array.from(selInfo.getRangeAt(0).getClientRects()).length : -1;
-        out.pdfRects = viewer.selectionToPdf();
-        viewer.onMouseUp({ target: spans[2] });
-        out.selectedAnnots = active.annots.length;
-        out.selectedRects = active.annots[0] ? active.annots[0].rects.length : 0;
-        await new Promise((r) => setTimeout(r, 400));
-        out.annotInPage = !!document.querySelector('.annot.hl');
-        out.spanText = spans[2].textContent;
-        out.selAgain = window.getSelection().toString();
-      }
-      out.steps.push('select');
-    } else if (scene === 'undo') {
-      S.silentNote = true;
-      createAnnot({ page: 1, type: 'highlight', rects: [[72, 640, 520, 655]], color: '#ffe14d', content: 'undo' });
-      S.silentNote = false;
-      out.afterCreate = active.annots.length;
-      await undo();
-      out.afterUndo = active.annots.length;
-      await redo();
-      out.afterRedo = active.annots.length;
-      out.steps.push('undo');
-    } else if (scene === 'multi') {
-      const r = await P.readFile('D:/REA/minipdf/build/annotations.pdf');
-      await openFromBytes(r.data, { path: r.path, name: r.name });
-      await new Promise((r2) => setTimeout(r2, 900));
-      out.tabs = document.querySelectorAll('.doc-tab').length;
-      out.activeName = active.name;
-      out.names = S.docs.map((d) => d.name);
-      out.steps.push('multi');
-    } else if (scene === 'edit' || scene === 'edit-saved' || scene === 'edit-zoom' || scene === 'edit-clean') {
-      const clean = scene === 'edit-clean';
-      // 1) 文本框：从工具条上的按钮点进去，再点页面
-      openToolPanel('annotate');
-      const tbBtn = document.querySelector('#annotBar button[data-tool="textbox"]');
-      out.barButton = !!tbBtn;
-      if (tbBtn) tbBtn.click(); else setTool('textbox');
-      await new Promise((r) => setTimeout(r, 150));
-      out.toolAfterClick = S.tool;
-      const pageEl = document.querySelector('.page');
-      const pr = pageEl.getBoundingClientRect();
-      const cx = pr.left + 140, cy = pr.top + (clean ? 470 : 200);
-      const pe = (type) => new PointerEvent(type, {
-        bubbles: true, cancelable: true, clientX: cx, clientY: cy,
-        pointerId: 1, pointerType: 'mouse', isPrimary: true,
-      });
-      pageEl.dispatchEvent(pe('pointerdown'));
-      pageEl.dispatchEvent(pe('pointerup'));
-      await new Promise((r) => setTimeout(r, 250));
-      out.boxCreated = active.annots.filter((a) => a.type === 'textbox').length;
-      const box = document.querySelector('.annot.textbox');
-      const edit = box && box.querySelector('.tb-edit');
-      out.boxInDom = !!box;
-      out.editInDom = !!edit;
-      out.editingClass = !!document.querySelector('.annot.textbox.editing');
-      if (edit) {
-        out.focused = document.activeElement === edit;
-        out.selectAll = window.getSelection().toString().length;
-        edit.textContent = '编辑功能测试：第一行中文，第二行用来验证自动换行与高度增长，第三行再长一点看看会不会被裁掉。';
-        edit.dispatchEvent(new Event('input', { bubbles: true }));
-        // 在框里按退格只能删字，不能把整个框删掉
-        const before = active.annots.filter((a) => a.type === 'textbox').length;
-        edit.dispatchEvent(new KeyboardEvent('keydown', { key: 'Backspace', bubbles: true }));
-        out.backspaceKeptBox = active.annots.filter((a) => a.type === 'textbox').length === before;
-      }
-      const tb = active.annots.find((a) => a.type === 'textbox');
-      // 回车在 contenteditable 里是 <div>，取文本要还原成 \n
-      if (edit) {
-        edit.innerHTML = '第一行文字<div>第二行：按回车换行</div><div>第三行</div>';
-        edit.dispatchEvent(new Event('input', { bubbles: true }));
-      }
-      out.multiLine = tb ? tb.content.split('\n').length : 0;
-      out.textContent = tb ? tb.content.slice(0, 12) : null;
-      out.textRect = tb ? tb.rects[0].map((v) => +v.toFixed(1)) : null;
-      out.grewHeight = tb ? +(tb.rects[0][3] - tb.rects[0][1]).toFixed(1) : 0;
-      // 预览 canvas 上确实画了字（非透明像素）——输入层可见时 canvas 是隐藏的，先失焦
-      if (edit) {
-        edit.blur();
-        await new Promise((r) => setTimeout(r, 200));
-        out.canvasPixels = canvasInk(document.querySelector('.annot.textbox .tb-canvas'));
-        const cv0 = document.querySelector('.annot.textbox .tb-canvas');
-        out.canvasWh = cv0 ? [cv0.width, cv0.height] : null;
-        out.canvasInkBox = document.querySelector('.annot.textbox') ? 1 : 0;
-      }
-
-      // 2) 签名：宽高比不能被拉扁
-      if (clean) { out.signRatio = null; }
-      const sc = document.createElement('canvas');
-      sc.width = 240; sc.height = 80;
-      const sctx = sc.getContext('2d');
-      sctx.strokeStyle = '#111'; sctx.lineWidth = 5;
-      sctx.beginPath(); sctx.moveTo(20, 55); sctx.quadraticCurveTo(90, 10, 220, 45); sctx.stroke();
-      if (!clean) {
-      S.lastSignature = sc.toDataURL('image/png');
-      S.assetRatio = 3;
-      setTool('sign');
-      pageEl.dispatchEvent(pe('pointerdown'));
-      pageEl.dispatchEvent(pe('pointerup'));
-      await new Promise((r) => setTimeout(r, 200));
-      }
-      const sg = active.annots.find((a) => a.type === 'sign');
-      out.signRatio = sg ? +((sg.rects[0][2] - sg.rects[0][0]) / (sg.rects[0][3] - sg.rects[0][1])).toFixed(2) : null;
-
-      // 2b) 图片：宽图 400x100 放上去应保持 4:1
-      const ic = document.createElement('canvas');
-      ic.width = 400; ic.height = 100;
-      const ictx = ic.getContext('2d');
-      ictx.fillStyle = '#1473e6'; ictx.fillRect(0, 0, 400, 100);
-      S.pendingImage = ic.toDataURL('image/png');
-      S.assetRatio = await imageRatio(S.pendingImage);
-      setTool('image');
-      pageEl.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, clientX: pr.left + 420, clientY: pr.top + 520, pointerId: 3, pointerType: 'mouse', isPrimary: true }));
-      pageEl.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, cancelable: true, clientX: pr.left + 420, clientY: pr.top + 520, pointerId: 3, pointerType: 'mouse', isPrimary: true }));
-      await new Promise((r) => setTimeout(r, 200));
-      const im = active.annots.filter((a) => a.type === 'image').pop();
-      out.imageRatio = im ? +((im.rects[0][2] - im.rects[0][0]) / (im.rects[0][3] - im.rects[0][1])).toFixed(2) : null;
-
-      // 3) 选择工具下能选中文本框（不能被重建掉焦点）
-      setTool('select');
-      await new Promise((r) => setTimeout(r, 120));
-      const boxEl = document.querySelector('.annot.textbox');
-      if (boxEl) {
-        const br = boxEl.getBoundingClientRect();
-        const opts2 = {
-          bubbles: true, cancelable: true, clientX: br.left + 6, clientY: br.top + 6,
-          pointerId: 2, pointerType: 'mouse', isPrimary: true,
-        };
-        boxEl.dispatchEvent(new PointerEvent('pointerdown', opts2));
-        boxEl.dispatchEvent(new PointerEvent('pointerup', opts2));
-        out.selected = !!viewer.selectedId && viewer.selectedId === (tb && tb.id);
-        out.selectedClass = !!document.querySelector('.annot.textbox.selected');
-        out.delBadge = !!document.querySelector('.annot.textbox .del');
-      }
-
-      // 4) 保存后：文字变成页面里的图片，那块区域真的被画上了东西
-      const bytes = await ops.savePdf(active.bytes, active.annots.filter((a) => !a.inFile), {}, {});
-      out.savedBytes = bytes.length;
-      const re = await loadPdf(bytes);
-      const ld = await window.PDFLib.PDFDocument.load(bytes);
-      const res = ld.getPages()[0].node.Resources();
-      const xo = res && res.lookup(window.PDFLib.PDFName.of('XObject'));
-      out.imageXObjects = xo ? xo.keys().length : 0;
-      const shot = await renderPageOffscreen(re.pdf, 1, 2);
-      const sctx2 = shot.getContext('2d');
-      const pageOne = await re.pdf.getPage(1);
-      const vp2 = pageOne.getViewport({ scale: 2 });
-      let dark = 0;
-      if (tb) {
-        const rr = vp2.convertToViewportRectangle(tb.rects[0]);
-        const x0 = Math.max(0, Math.floor(Math.min(rr[0], rr[2])));
-        const y0 = Math.max(0, Math.floor(Math.min(rr[1], rr[3])));
-        const ww = Math.max(1, Math.ceil(Math.abs(rr[2] - rr[0])));
-        const hh2 = Math.max(1, Math.ceil(Math.abs(rr[3] - rr[1])));
-        const d2 = sctx2.getImageData(x0, y0, ww, hh2).data;
-        for (let i = 0; i < d2.length; i += 4) if (d2[i] < 120 && d2[i + 1] < 120 && d2[i + 2] < 120) dark++;
-      }
-      out.darkPixels = dark;
-      // 收窄宽度后高度应重新长高，而不是被裁
-      if (tb) {
-        const wide = tb.rects[0][3] - tb.rects[0][1];
-        tb.rects[0][2] = tb.rects[0][0] + 110;
-        viewer.renderAnnotations();
-        await new Promise((r) => setTimeout(r, 120));
-        viewer.syncTextboxHeights();
-        out.narrow = { wideHeight: +wide.toFixed(1), narrowHeight: +(tb.rects[0][3] - tb.rects[0][1]).toFixed(1) };
-      }
-      // 白底擦除的 A/B：同一块区域，带白底应该更少"原文的黑色像素"
-      const countDark = async (bts, rect) => {
-        const dd = await loadPdf(bts);
-        const shot2 = await renderPageOffscreen(dd.pdf, 1, 2);
-        const pg = await dd.pdf.getPage(1);
-        const v = pg.getViewport({ scale: 2 });
-        const rr = v.convertToViewportRectangle(rect);
-        const gx = Math.max(0, Math.floor(Math.min(rr[0], rr[2])));
-        const gy = Math.max(0, Math.floor(Math.min(rr[1], rr[3])));
-        const gw = Math.max(1, Math.ceil(Math.abs(rr[2] - rr[0])));
-        const gh = Math.max(1, Math.ceil(Math.abs(rr[3] - rr[1])));
-        const px = shot2.getContext('2d').getImageData(gx, gy, gw, gh).data;
-        let n = 0;
-        for (let i = 0; i < px.length; i += 4) if (px[i] < 120 && px[i + 1] < 120 && px[i + 2] < 120) n++;
-        return n;
-      };
-      if (tb) {
-        out.darkWithErase = await countDark(bytes, tb.rects[0]);
-        out.darkNoErase = await countDark(await ops.savePdf(active.bytes, [{ ...tb, erase: false }], {}, {}), tb.rects[0]);
-      }
-      out.steps.push('edit');
-      if (scene === 'edit-saved' || scene === 'edit-zoom' || scene === 'edit-clean') {
-        await openFromBytes(bytes, { name: 'edit-saved.pdf' });
-        await new Promise((r) => setTimeout(r, 900));
-        viewer.goToPage(1, { instant: true });
-        await new Promise((r) => setTimeout(r, 600));
-        if (scene === 'edit-zoom' || scene === 'edit-clean') {
-          viewer.applyScale('custom', 3, { keepAnchor: false });
-          await new Promise((r) => setTimeout(r, 1200));
-          if (tb) {
-            const pp = await active.pdf.getPage(1);
-            const vp3 = pp.getViewport({ scale: viewer.scale });
-            const q = vp3.convertToViewportRectangle(tb.rects[0]);
-            const el0 = viewer.pageEls[0];
-            viewer.viewerEl.scrollTop = Math.max(0, el0.offsetTop + Math.min(q[1], q[3]) - 40);
-          }
-        }
-        out.steps.push('edit-saved');
-      }
-    } else if (scene === 'text-props' || scene === 'text-save') {
-      /* 一个文本框，从工具条建出来，选中后逐项改「格式」面板的每一项 */
-      openToolPanel('annotate');
-      const tbBtn = document.querySelector('#annotBar button[data-tool="textbox"]');
-      if (tbBtn) tbBtn.click(); else setTool('textbox');
-      await new Promise((r) => setTimeout(r, 120));
-      const pageEl = document.querySelector('.page');
-      const pr = pageEl.getBoundingClientRect();
-      const at = (x, y, id = 1) => {
-        const o = { bubbles: true, cancelable: true, clientX: pr.left + x, clientY: pr.top + y, pointerId: id, pointerType: 'mouse', isPrimary: true };
-        pageEl.dispatchEvent(new PointerEvent('pointerdown', o));
-        pageEl.dispatchEvent(new PointerEvent('pointerup', o));
-      };
-      at(150, 200);
-      await new Promise((r) => setTimeout(r, 220));
-      let box = document.querySelector('.annot.textbox');
-      let edit = box && box.querySelector('.tb-edit');
-      edit.textContent = '格式测试 Format ABC';
-      edit.dispatchEvent(new Event('input', { bubbles: true }));
-      edit.blur();
-      await new Promise((r) => setTimeout(r, 180));
-
-      const tb = active.annots.find((a) => a.type === 'textbox');
-      out.created = !!tb;
-      // 选中它（选择工具下点一下）
-      setTool('select');
-      await new Promise((r) => setTimeout(r, 100));
-      box = document.querySelector('.annot.textbox');
-      const br = box.getBoundingClientRect();
-      const po = { bubbles: true, cancelable: true, clientX: br.left + 4, clientY: br.top + 4, pointerId: 2, pointerType: 'mouse', isPrimary: true };
-      box.dispatchEvent(new PointerEvent('pointerdown', po));
-      box.dispatchEvent(new PointerEvent('pointerup', po));
-      await new Promise((r) => setTimeout(r, 120));
-      out.selected = viewer.selectedId === tb.id;
-      openToolPanel('textprops');
-      await new Promise((r) => setTimeout(r, 120));
-
-      const panelBody = () => document.querySelector('#toolsGrid .tpbody');
-      const inkNow = () => canvasInk(document.querySelector('.annot.textbox .tb-canvas'));
-      const colorNow = () => canvasInkColor(document.querySelector('.annot.textbox .tb-canvas'));
-      const hNow = () => +(tb.rects[0][3] - tb.rects[0][1]).toFixed(1);
-      const numInput = (i) => panelBody().querySelectorAll('input[type="number"]')[i];
-      const setNum = async (i, v) => {
-        const el = numInput(i);
-        el.value = String(v);
-        el.dispatchEvent(new Event('change', { bubbles: true }));
-        await new Promise((r) => setTimeout(r, 130));
-        return Number(el.value);
-      };
-      // 面板不是每次都重建，这里用「重新取一次 DOM」的方式保证读到新状态
-      const panelState = () => {
-        const b = panelBody();
-        return {
-          font: b.querySelector('select.sel') ? b.querySelector('select.sel').value : null,
-          size: Number(b.querySelectorAll('input[type="number"]')[0].value),
-          color: (b.querySelector('input[type="color"]') || {}).value,
-          lineSpacing: Number(b.querySelectorAll('input[type="number"]')[1].value),
-          active: Array.from(b.querySelectorAll('.chip.active')).map((x) => x.title || x.textContent.trim()),
-        };
-      };
-
-      out.base = { h: hNow(), ink: inkNow(), color: colorNow(), ...panelState() };
-
-      // 1) 字体：宋体
-      const fsel = panelBody().querySelector('select.sel');
-      fsel.value = 'SimSun';
-      fsel.dispatchEvent(new Event('change', { bubbles: true }));
-      await new Promise((r) => setTimeout(r, 150));
-      out.font = { applied: tb.font, panel: panelState().font };
-
-      // 2) 字号：24
-      out.size = { applied: null, h: 0, ink: 0 };
-      await setNum(0, 24);
-      out.size.applied = tb.fontSize;
-      out.size.h = hNow();
-      out.size.ink = inkNow();
-
-      // 3) 颜色：红
-      const col = panelBody().querySelector('input[type="color"]');
-      col.value = '#e8453c';
-      col.dispatchEvent(new Event('change', { bubbles: true }));
-      await new Promise((r) => setTimeout(r, 150));
-      out.color = { applied: tb.color, px: colorNow() };
-
-      // 4) 字形：加粗 + 斜体 + 下划线
-      const clickTitle = async (t) => {
-        const b = Array.from(panelBody().querySelectorAll('button')).find((x) => x.title === t);
-        if (!b) return false;
-        b.click();
-        await new Promise((r) => setTimeout(r, 140));
-        return true;
-      };
-      out.glyph = {};
-      out.glyph.boldBtn = await clickTitle('加粗');
-      out.glyph.italicBtn = await clickTitle('斜体');
-      out.glyph.underlineBtn = await clickTitle('下划线');
-      out.glyph.state = { bold: tb.bold, italic: tb.italic, underline: tb.underline };
-      out.glyph.ink = inkNow();
-
-      // 5) 对齐：居中；行距 2.0
-      await clickTitle('居中');
-      out.align = tb.align;
-      out.alignInk = inkNow();
-      out.lineSpacing = await setNum(1, 2);
-      out.lineSpacingH = hNow();
-
-      // 6) 字符间距 / 水平缩放：用固定短串量，避免折行干扰读数
-      const probeW = () => {
-        const probe = { ...tb, content: 'AVAVAVAV' };
-        const lay = ops.textBoxLines(probe, 520);
-        return lay.lines.length ? +lay.lines[0].w.toFixed(1) : 0;
-      };
-      const w0 = probeW();
-      out.charSpacing = await setNum(3, 4);
-      out.charSpacingW = { before: w0, after: probeW() };
-      out.hScale = await setNum(4, 160);
-      out.hScaleW = probeW();
-
-      // 7) 项目符号 + 不透明度
-      const bullet = Array.from(panelBody().querySelectorAll('button')).find((x) => x.textContent.trim() === '• 项目符号');
-      if (bullet) { bullet.click(); await new Promise((r) => setTimeout(r, 140)); }
-      out.list = tb.list;
-      out.opacity = await setNum(5, 0.45);
-      out.finalInk = inkNow();
-
-      // 8) 旋转 90° 与翻转
-      const rotBtn = Array.from(panelBody().querySelectorAll('button')).find((x) => (x.title || '').startsWith('旋转'));
-      if (rotBtn) { rotBtn.click(); await new Promise((r) => setTimeout(r, 140)); }
-      out.rotate = tb.rotate;
-      out.rotInk = inkNow();
-
-      // 收尾：转回 0°、不透明度回到 1，留一个正常可读的成品（上面的读数已经证明这两项生效）
-      const rotBtn2 = () => Array.from(panelBody().querySelectorAll('button')).find((x) => (x.title || '').startsWith('旋转'));
-      for (let i = 0; i < 4 && tb.rotate; i++) {
-        const b = rotBtn2();
-        if (!b) break;
-        b.click();
-        await new Promise((r) => setTimeout(r, 130));
-      }
-      out.rotateBack = tb.rotate;
-      out.opacityBack = await setNum(5, 1);
-      out.finalViewInk = inkNow();
-
-      out.styleSnapshot = {
-        font: tb.font, fontSize: tb.fontSize, color: tb.color, bold: tb.bold, italic: tb.italic,
-        underline: tb.underline, align: tb.align, lineSpacing: tb.lineSpacing, paraSpacing: tb.paraSpacing,
-        charSpacing: tb.charSpacing, hScale: tb.hScale, list: tb.list, opacity: tb.opacity, rotate: tb.rotate,
-      };
-
-      // 9) 存盘：像素里应该能找到红色，且位置/尺寸变成写进文件的那块
-      if (scene === 'text-save') {
-        const bytes = await ops.savePdf(active.bytes, active.annots.filter((a) => !a.inFile), {}, {});
-        out.savedBytes = bytes.length;
-        const dd = await loadPdf(bytes);
-        const shot = await renderPageOffscreen(dd.pdf, 1, 2);
-        const pg = await dd.pdf.getPage(1);
-        const v = pg.getViewport({ scale: 2 });
-        const rr = v.convertToViewportRectangle(tb.rects[0]);
-        const gx = Math.max(0, Math.floor(Math.min(rr[0], rr[2])));
-        const gy = Math.max(0, Math.floor(Math.min(rr[1], rr[3])));
-        const gw = Math.max(1, Math.ceil(Math.abs(rr[2] - rr[0])));
-        const gh = Math.max(1, Math.ceil(Math.abs(rr[3] - rr[1])));
-        const px = shot.getContext('2d').getImageData(gx, gy, gw, gh).data;
-        let red = 0, dark = 0;
-        for (let i = 0; i < px.length; i += 4) {
-          if (px[i] > 150 && px[i + 1] < 110 && px[i + 2] < 110) red++;
-          if (px[i] < 120 && px[i + 1] < 120 && px[i + 2] < 120) dark++;
-        }
-        out.savedRed = red;
-        out.savedDark = dark;
-        await P.writeFile('D:/REA/minipdf/build/text-styled.pdf', bytes);
-        out.savedPath = 'D:/REA/minipdf/build/text-styled.pdf';
-        // 把这张字图单独存一份，方便肉眼验字形与行距
-        const png = ops.textboxToPng(tb, 4);
-        const bin = Uint8Array.from(atob(png.split(',')[1]), (c) => c.charCodeAt(0));
-        await P.writeFile('D:/REA/minipdf/build/text-styled.png', bin);
-        // 重开一遍，检查文件里真的有这张字图（XObject）而页面文本没变
-        await openFromBytes(bytes, { name: 'text-styled.pdf' });
-        await new Promise((r) => setTimeout(r, 900));
-        const p1 = await active.pdf.getPage(1);
-        const ld = await window.PDFLib.PDFDocument.load(bytes);
-        const res = ld.getPages()[0].node.Resources();
-        const xo = res && res.lookup(window.PDFLib.PDFName.of('XObject'));
-        out.xobjects = xo ? xo.keys().length : 0;
-        out.reopenedPages = active.pages.length;
-      }
-      out.steps.push('text-props');
-    } else if (scene === 'img-props') {
-      /* 图片：选中后走「图片格式」面板，翻转 / 旋转 / 裁剪 */
-      const ic = document.createElement('canvas');
-      ic.width = 400; ic.height = 100;
-      const ictx = ic.getContext('2d');
-      ictx.fillStyle = '#1473e6';
-      ictx.fillRect(0, 0, 400, 100);
-      ictx.fillStyle = '#ffe14d';
-      ictx.fillRect(0, 0, 80, 100);
-      S.pendingImage = ic.toDataURL('image/png');
-      S.assetRatio = 4;
-      const pageEl = document.querySelector('.page');
-      const pr = pageEl.getBoundingClientRect();
-      const tap = (x, y, id) => {
-        const o = { bubbles: true, cancelable: true, clientX: pr.left + x, clientY: pr.top + y, pointerId: id, pointerType: 'mouse', isPrimary: true };
-        pageEl.dispatchEvent(new PointerEvent('pointerdown', o));
-        pageEl.dispatchEvent(new PointerEvent('pointerup', o));
-      };
-      setTool('image');
-      tap(200, 300, 1);
-      await new Promise((r) => setTimeout(r, 220));
-      const im = active.annots.find((a) => a.type === 'image');
-      out.placed = !!im;
-      out.ratio = im ? +((im.rects[0][2] - im.rects[0][0]) / (im.rects[0][3] - im.rects[0][1])).toFixed(2) : null;
-
-      setTool('select');
-      await new Promise((r) => setTimeout(r, 100));
-      const imgEl = document.querySelector('.annot.img');
-      const ir = imgEl.getBoundingClientRect();
-      const opts = { bubbles: true, cancelable: true, clientX: ir.left + 8, clientY: ir.top + 8, pointerId: 2, pointerType: 'mouse', isPrimary: true };
-      imgEl.dispatchEvent(new PointerEvent('pointerdown', opts));
-      imgEl.dispatchEvent(new PointerEvent('pointerup', opts));
-      await new Promise((r) => setTimeout(r, 150));
-      out.panel = S.panelTool;
-      out.selected = viewer.selectedId === im.id;
-      out.delBadge = !!document.querySelector('.annot.img .del');
-
-      const findBtn = (t) => Array.from(document.querySelectorAll('#toolsGrid .tpbody button')).find((x) => (x.title || '').startsWith(t) || x.textContent.trim().startsWith(t));
-      const flip = findBtn('水平翻转');
-      out.flipBtn = !!flip;
-      if (flip) { flip.click(); await new Promise((r) => setTimeout(r, 150)); }
-      out.flipH = !!im.flipH;
-      out.imgTransform = document.querySelector('.annot.img')?.style.transform || '';
-
-      const rot = findBtn('旋转 90°');
-      out.rotBtn = !!rot;
-      const w0 = im.rects[0][2] - im.rects[0][0];
-      const h0 = im.rects[0][3] - im.rects[0][1];
-      if (rot) { rot.click(); await new Promise((r) => setTimeout(r, 180)); }
-      out.rotate = im.rotate;
-      out.rectSwap = {
-        before: [+w0.toFixed(1), +h0.toFixed(1)],
-        after: [+(im.rects[0][2] - im.rects[0][0]).toFixed(1), +(im.rects[0][3] - im.rects[0][1]).toFixed(1)],
-      };
-
-      // 裁剪：直接调内核，验证比例与像素
-      const cr = await ops.cropRaster(im.dataUrl, { l: 0.25, r: 0.25 });
-      out.crop = { ratio: +cr.ratio.toFixed(2), w: cr.w, h: cr.h };
-      const img2 = await new Promise((res) => { const i = new Image(); i.onload = () => res(i); i.src = cr.dataUrl; });
-      const cc = document.createElement('canvas');
-      cc.width = img2.naturalWidth; cc.height = img2.naturalHeight;
-      const cctx = cc.getContext('2d');
-      cctx.drawImage(img2, 0, 0);
-      out.cropLeftPx = Array.from(cctx.getImageData(0, 0, 1, 1).data);
-      out.cropSize = [img2.naturalWidth, img2.naturalHeight];
-
-      // 换回不旋转，保存一次，确认写进文件后仍有像素
-      pushSnapshot();
-      im.dataUrl = cr.dataUrl;
-      im.rects[0][1] = im.rects[0][3] - Math.max(6, (im.rects[0][2] - im.rects[0][0]) / cr.ratio);
-      const bytes = await ops.savePdf(active.bytes, active.annots.filter((a) => !a.inFile), {}, {});
-      out.savedBytes = bytes.length;
-      const dd = await loadPdf(bytes);
-      const ld = await window.PDFLib.PDFDocument.load(bytes);
-      const res = ld.getPages()[0].node.Resources();
-      const xo = res && res.lookup(window.PDFLib.PDFName.of('XObject'));
-      out.xobjects = xo ? xo.keys().length : 0;
-      out.steps.push('img-props');
-    } else if (scene === 'savedview') {
-      S.silentNote = true;
-      createAnnot({ page: 1, type: 'highlight', rects: [[72, 640, 520, 655], [72, 620, 300, 635]], color: '#ffe14d', content: '双行高亮' });
-      createAnnot({ page: 1, type: 'underline', rects: [[72, 560, 470, 573]], color: '#e8453c', content: '' });
-      createAnnot({ page: 1, type: 'strikeout', rects: [[72, 520, 400, 533]], color: '#111111', content: '' });
-      createAnnot({ page: 1, type: 'note', rects: [[470, 600, 490, 620]], color: '#ff9f1a', content: '这是一条中文便签，用来验证 UTF-16 写入' });
-      createAnnot({ page: 1, type: 'ink', rects: [[300, 430, 460, 480]], color: '#1473e6', points: [[300, 470], [330, 440], [360, 480], [390, 445], [420, 478], [455, 450]], strokeWidth: 2 });
-      createAnnot({ page: 1, type: 'rect', rects: [[72, 360, 300, 410]], color: '#2fb344', content: '' });
-      createAnnot({ page: 1, type: 'arrow', rects: [[320, 360, 470, 410]], points: [[320, 370], [470, 405]], color: '#8e5bd8', strokeWidth: 2 });
-      S.silentNote = false;
-      const b = await ops.savePdf(active.bytes, active.annots.filter((a) => !a.inFile), {});
-      await P.writeFile('D:/REA/minipdf/build/annotations.pdf', b);
-      await openFromBytes(b, { name: 'annotations.pdf' });
-      viewer.goToPage(1, { instant: true });
-      await new Promise((r) => setTimeout(r, 1200));
-      const page1 = await active.pdf.getPage(1);
-      const list = await page1.getAnnotations({ intent: 'display' });
-      out.bakedAnnots = list.filter((a) => ['Highlight', 'Underline', 'StrikeOut', 'Text', 'Ink', 'Square', 'Line'].includes(a.subtype)).map((a) => a.subtype);
-      out.contents = list.filter((a) => a.subtype === 'Text').map((a) => (a.contentsObj && a.contentsObj.str) || a.contents);
-      out.steps.push('savedview');
-    } else if (scene === 'move') {
-      await doMovePage(0, 2);
-      await new Promise((r) => setTimeout(r, 900));
-      const tc = await getTextContent(active.pdf, 1);
-      out.page1Text = tc.items.map((i) => i.str).join(' ').slice(0, 60);
-      out.steps.push('move');
-    } else if (scene === 'redact') {
-      const before = active.bytes.length;
-      const t0 = await getTextContent(active.pdf, 1);
-      out.textBefore = t0.items.map((i) => i.str).join('').length;
-      const rb = await ops.rasterize(active.bytes, async (n, scale) => renderPageOffscreen(active.pdf, n, scale), {
-        dpi: 150, quality: 0.85, affected: new Set([0]), redacts: [{ page: 1, rect: [60, 600, 540, 700] }],
-      });
-      out.redactedBytes = rb.length;
-      const re = await loadPdf(rb);
-      out.redactedPages = re.numPages;
-      const t1 = await getTextContent(re.pdf, 1);
-      out.textAfter = t1.items.map((i) => i.str).join('').length;
-      out.steps.push('redact');
-    } else if (scene === 'dark') {
-      S.theme = 'dark';
-      applyTheme();
-      await new Promise((r) => setTimeout(r, 500));
-      out.steps.push('dark');
-    } else if (scene === 'forms') {
-      viewer.goToPage(4, { instant: true });
-      await new Promise((r) => setTimeout(r, 1200));
-      const fields = document.querySelectorAll('.form-layer input, .form-layer select, .form-layer textarea');
-      out.formInputs = fields.length;
-      if (fields.length) {
-        fields[0].value = 'Ada Lovelace';
-        fields[0].dispatchEvent(new Event('change'));
-        active.fields.fullName = 'Ada Lovelace';
-      }
-      out.fieldValues = JSON.parse(JSON.stringify(active.fields));
-      const fb = await ops.savePdf(active.bytes, [], active.fields, {});
-      const fdoc = await loadPdf(fb);
-      const fp = await fdoc.pdf.getPage(4);
-      const anns = await fp.getAnnotations({ intent: 'display' });
-      out.savedFieldValue = (anns.find((a) => a.fieldName === 'fullName') || {}).fieldValue || null;
-      out.annotSample = anns.filter((a) => a.subtype === 'Widget').map((a) => ({ f: a.fieldName, v: a.fieldValue, ft: a.fieldType }));
-      const ld = await window.PDFLib.PDFDocument.load(fb);
-      out.libFieldValue = ld.getForm().getTextField('fullName').getText();
-      out.steps.push('forms');
-    } else if (scene === 'pageops') {
-      const before = active.pages[0].rotate;
-      await rotateSelected(90, true);
-      await new Promise((r) => setTimeout(r, 600));
-      out.rotate = { before, after: active.pages[0].rotate };
-      await new Promise((r) => setTimeout(r, 300));
-      out.steps.push('pageops');
-    } else if (scene === 'menu') {
-      const btn = document.querySelector('#menubar .menu-btn');
-      btn.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, clientX: 40, clientY: 12 }));
-      await new Promise((r) => setTimeout(r, 400));
-      out.steps.push('menu');
-    } else if (scene === 'edit-panel') {
-      openToolPanel('edit');
-      setTool('textbox');
-      await new Promise((r) => setTimeout(r, 400));
-      out.steps.push('edit-panel');
-    } else if (scene === 'annotate-panel') {
-      openToolPanel('annotate');
-      setTool('highlight');
-      await new Promise((r) => setTimeout(r, 400));
-      out.steps.push('annotate-panel');
-    } else if (scene === 'startup') {
-      await new Promise((r) => setTimeout(r, 1200));
-      out.steps.push('startup');
-    } else if (scene === 'welcome') {
-      out.steps.push('welcome');
-      await new Promise((r) => setTimeout(r, 400));
-    } else if (scene === 'io') {
-      await openPath('D:/REA/minipdf/samples/sample.pdf', 'sample.pdf');
-      await new Promise((r) => setTimeout(r, 900));
-      S.silentNote = true;
-      createAnnot({ page: 2, type: 'highlight', rects: [[72, 600, 400, 614]], color: '#ffe14d', content: 'io test' });
-      S.silentNote = false;
-      const outBytes = await ops.savePdf(active.bytes, active.annots.filter((a) => !a.inFile), {});
-      const wr = await P.writeFile('D:/REA/minipdf/build/io-saved.pdf', outBytes);
-      out.ioWrite = wr;
-      const back = await P.readFile('D:/REA/minipdf/build/io-saved.pdf');
-      out.ioBack = back && !back.error ? back.data.length : back;
-      const re = await loadPdf(back.data);
-      out.ioPages = re.numPages;
-      out.ioKey = re.fingerprints && re.fingerprints[0];
-      out.steps.push('io');
-    }
-
-    out.pages = active ? active.numPages : 0;
-    out.debug = (() => {
-      const pv = document.querySelector('#viewer');
-      const els = document.querySelectorAll('.page');
-      const first = els[0];
-      const r = first && first.getBoundingClientRect();
-      return {
-        pageEls: els.length,
-        rendered: document.querySelectorAll('.page[data-rendered="1"]').length,
-        vw: pv.clientWidth,
-        scale: Number(viewer.scale.toFixed(3)),
-        firstW: r ? Math.round(r.width) : null,
-        annots: active ? active.annots.length : 0,
-        annotEls: document.querySelectorAll('.annot').length,
-        hits: active ? active.searchHits.length : 0,
-        toolCard: document.querySelectorAll('.tool-card').length,
-        dirty: active ? active.dirty : null,
-        tabDot: !!document.querySelector('.doc-tab .dot'),
-        spanSample: (() => { const sp = document.querySelector('.page .textLayer span'); return sp ? { t: sp.textContent.slice(0, 30), len: sp.textContent.length, nodes: sp.childNodes.length } : null; })(),
-      };
-    })();
-    out.libs = { pdfLib: !!window.PDFLib, root: !!$('#pages') };
-    const bytes = await ops.savePdf(active ? active.bytes : new Uint8Array(await (await fetch('/samples/sample.pdf')).arrayBuffer()), active ? active.annots.filter((a) => !a.inFile) : [], {});
-    out.savedBytes = bytes.length;
-    const re = await loadPdf(bytes);
-    out.savedPages = re.numPages;
-    const p1 = await re.pdf.getPage(1);
-    const anns = await p1.getAnnotations({ intent: 'display' });
-    out.savedAnnots = anns.filter((a) => ['Highlight', 'Underline', 'StrikeOut', 'Text', 'Square', 'Ink', 'Line'].includes(a.subtype)).length;
-    out.ok = true;
-  } catch (err) {
-    out.ok = false;
-    out.error = (err && err.stack) || String(err);
-    out.bootErrors = (window.__bootErrors || []).slice(-4);
-  }
-  return out;
-};
-
-/* ────────────────────────────────────────────────────────────
    启动
    ──────────────────────────────────────────────────────────── */
 async function boot() {
@@ -3113,7 +2000,13 @@ async function boot() {
     });
     P.closeResponse(ok === 'quit');
   });
-  registerBridge();
+  registerBridge({ P, S, getActive, viewer, setTool, renderSidebar, applyTheme, createAnnot, toast });
+  registerSmoke({
+    P, S, getActive, viewer, ops, loadPdf, getTextContent, renderPageOffscreen,
+    openFromBytes, openPath, runSearch, createAnnot, promptNote, undo, redo,
+    pushSnapshot, renderSidebar, openToolPanel, setTool, signatureModal, imageRatio,
+    doMovePage, rotateSelected, applyTheme,
+  });
   const openArg = new URLSearchParams(location.search).get('open');
   if (openArg) await openPath(openArg);
   if (S.docs.length === 0) showWelcome();
