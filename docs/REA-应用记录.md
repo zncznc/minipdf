@@ -235,3 +235,56 @@ REA 那句"证据不全导致的没看到不等于不存在"，反过来也成�
 ## 1.2.1：修复标题栏空白区域无法拖动窗口
 
 - `app/css/app.css` 将 `#tabstrip` 由 `-webkit-app-region: no-drag` 改为 `drag`，仅对 `.doc-tab` 与 `.tab-new` 保留 `no-drag`。
+
+## 2.0.0：深入复刻 Acrobat DC 2023 全工作流界面与功能并修复已知缺陷
+
+### REA 取证证据
+
+- 安装包 `D:\下载\pdf软件\Acrobat DC 2023\Setup.exe`：`sha256: 04889538532f10f910029a5ef65068aed713019fb50462546e82ee8ced81350b`，REA 证据 ID `ev_2802b1223b16bdc1dc8baf851406ac381ac7f02824a03308cc2864cde799e924`（PE 资源视图 `ev_a6c47d94629843a4162064cdac68edc3f0290398d3a3757dc5b2356c29963178`）。
+- `Core.cab` 解出 31 个 `*_R_RHP.aapp`、`index.html`、`manifest.json`，提取 Spectrum 色彩 token：`#1473e6`、`#0d66d0`、`#d7373f`、`#268e6c`、`#fa0f00`。
+- `Languages.cab` 解出 32 个 `.aapp24` 简体中文模块，重点对照 `appcenter`、`home`、`compare`、`pages`、`comments`、`edit`、`fillsign`、`forms`、`optimizepdf`、`redact`、`combine` 的 TopBar/RHP XML 定义。
+
+### 界面与功能落地
+
+- **界面架构复刻（Spectrum token + `app/js/views.mjs`）**：固定系统标签「主页 / 工具中心」、上下文居中二级工具栏 `#subbar`、全画布视图 `#appCanvas`（组织页面网格 / 比较文件 / 合并文件 / 创建 PDF）、单页/连续/双页对开模式与阅读模式（`Ctrl+H`）、`Ctrl+Shift+[` 逆时针旋转与 `Home`/`End` 跳页。
+- **核心功能补齐**：
+  - `ops.mjs`：新增 `line` 标准注释、`MARK_TYPES` 快捷标记（`checkmark`/`cross`/`circlemark`/`linemark`/`dotmark`）、`readAnnotNames()`（读取 `/NM`、`/T`、`/Subtype`、`/Rect`）、`insertBlankPage()`、`addBackground()`（前置 `/Contents` 数组不遮挡正文）、`addBatesNumbering()`、`addFormFields()`（文本框/复选框/下拉框）、`sanitizePdf()`、`createBlankPdf()`、`createPdfFromImages()`、`createPdfFromText()`；`savePdf()` 统一烘焙 `BAKED_TYPES`。
+  - `panels.mjs`：扩充水印面板（文档背景、贝茨编号）并新增「准备表单」面板（新增字段、清空、导出/导入 JSON）。
+  - `app.mjs`：评论面板支持筛选/排序/搜索/编辑/导出；缩略图改用 `IntersectionObserver` 懒渲染并支持 `Shift+Click` 连选；新增橡皮擦（擦除 `.annot.ink`）、粘性工具（保持选中）与 19 个图标（`icons.mjs`）。
+
+### 修复的缺陷
+
+- 修复 `index.html` 8 处 kebab-case `data-act` 与 `ACTIONS` 命名不一致导致工具栏按钮失效。
+- 修复 `modal()` 点取消时仍执行 `collect()` 的 bug。
+- 修复 `renderAnnotBar()` 图标键名错误导致回退到占位图标，并补入 `line` / `eraser`。
+- 修复 `renderHomeTools()` 在未打开文档时无响应的问题。
+- 修复 `closeDoc()` 误保存当前激活文档而非待关闭文档的问题，以及 `saveDoc()` 未剔除已烘焙 `BAKED_TYPES` 注释的问题。
+- 修复 `loadExistingAnnots()` 遗漏 `Circle` 映射及无法通过 `/NM` 识别 MiniPDF 自有注释的问题。
+- 修复 `viewer.mjs` `finishAnnotMove()` 在缩放/旋转下使用错误位移换算的问题。
+- 修复多行 `underline` / `strikeout` 渲染与冗余空 `<svg>` 容器问题。
+- 修复 `buildFormLayer()` 文本框缺少 `input` 监听、`applyFontSize()` 未同步 `S.textStyle.fontSize`、`applySnapshot()` 撤销/重做提示文案固定、`pickImage()` 缺少 `cancel` 监听的问题。
+- 修复 `viewer.mjs` `build()` 在垂直滚动条出现前计算缩放导致 `ResizeObserver` 二次重算，以及仅依赖 `requestAnimationFrame` 在窗口失焦/节流时首屏 `rendered: 0`（`measure` 场景偶发 `measured: false`）的竞态。
+
+### 明确未实现（引擎/环境边界，不做假功能）
+
+- AES/RC4 加密写入（`pdf-lib` 不支持加密写入）。
+- OCR 文字识别（`ScanDocAutomaticOCR`，未接入 OCR 引擎）。
+- Word/Excel/PPT 互转与正文流式重排。
+- 云协作与 PKI 数字证书签名。
+
+### 实测验证结果（`MINIPDF_SMOKE`，均 `ok: true`、无 `BOOT_ERRORS`）
+
+| 场景 | 关键实测读数 |
+|---|---|
+| `read` | `pages: 5`, `rendered: 2`, `toolCard: 20`, `savedBytes: 10741` |
+| `edit` | `boxCreated: 1`, `imageXObjects: 3`, `narrow: {wideHeight: 51.5, narrowHeight: 67.4}`, `savedBytes: 21638` |
+| `text-props` | `size.h: 67.4`, `color.px: [232,69,60]`, `finalViewInk: 10870`, `savedBytes: 36541` |
+| `img-props` | `flipH: true`, `rotate: 90`, `rectSwap: [132,33] -> [33,132]`, `xobjects: 1`, `savedBytes: 11389` |
+| `measure` | `measured: true`, `label: "50.27 mm"`, `badge: "50.27 mm"`, `rendered: 2`, `scale: 1.263`, `annotEls: 1`, `savedAnnots: 1` |
+| `redact` | `textBefore: 767`, `textAfter: 0`, `redactedBytes: 88592` |
+| `savedview` | `bakedAnnots: ["Highlight","Underline","StrikeOut","Text","Ink","Square","Line"]`, `savedAnnots: 7` |
+| `forms` | `formInputs: 3`, `savedFieldValue: "Ada Lovelace"`, `libFieldValue: "Ada Lovelace"`, `rendered: 5` |
+| `acrobat-ext` | `circleSaved: true`, `stampXObjects: 1`, `wmHfXObjects: 3`, `cropBox: [595,842] -> [555,782]`, `rendered: 2`, `annotEls: 2` |
+| `v2-bugs` | `zoomIncreased: true`, `modalCancelNull: true`, `barToolCount: 14`, `barBadIcons: []`, `multiUlSegs: 2`, `ownRemovable: true`, `savedAnnots: 2` |
+| `v2-ui` | `toolsViewOn: true`, `tcSections: 4`, `tcCards: 18`, `homeViewOn: true`, `subbarVisible: true`, `subbarBtns: 14`, `spreadActive: true`, `orgGridCards: 5` |
+| `v2-features` | `markXObjects: 2`, `lineSaved: true`, `bgTextPreserved: true`, `bgContentsIsArray: true`, `batesXObjects: 1`, `formTextBack: "Alice"`, `formCheckBack: true`, `pdfjsFieldNames: ["v2User","v2Agree"]`, `blankPages: 2`, `compareChangedPages: 5`, `sanitizedTitle: ""` |

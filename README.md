@@ -1,6 +1,6 @@
-# MiniPDF 1.2.1
+# MiniPDF 2.0.0
 
-一个把 Acrobat 那套工作流做出来的 PDF 桌面应用：**读、搜、注释、填表、签名、编排页面、真修订**。
+一个把 Acrobat 那套工作流做出来的 PDF 桌面应用：**读、搜、双页对开、注释、编辑、填表与准备表单、签名、比较、合并、创建、页面编排、水印/背景/贝茨、真修订与文档清理**。
 界面是 Electron + pdf.js 渲染 + pdf-lib 写回，所有处理在本机完成，文件不上传。
 
 ![MiniPDF 阅读界面](build/screenshot.png)
@@ -33,7 +33,7 @@
 ```bash
 npm install
 npm start                # 开发运行
-npm run dist             # 出安装包 → dist/minipdf_1.2.1_setup.exe
+npm run dist             # 出安装包 → dist/minipdf_2.0.0_setup.exe
 ```
 
 安装包 `npm run dist` 产物约 134 MB（Electron 自带 Chromium，装完 409 MB）。
@@ -51,7 +51,9 @@ npm run dist             # 出安装包 → dist/minipdf_1.2.1_setup.exe
 | 撤销 / 重做 | `Ctrl+Z` / `Ctrl+Y` |
 | 缩放 | `Ctrl+=` / `Ctrl+-` / `Ctrl+0`（100%） |
 | 适合宽度 / 适合页面 | `Ctrl+2` / `Ctrl+1` |
-| 旋转视图 | `Ctrl+]` |
+| 旋转视图 | `Ctrl+]`（顺时针） / `Ctrl+Shift+[`（逆时针） |
+| 阅读模式 | `Ctrl+H` |
+| 首页 / 末页 | `Home` / `End` |
 | 微调选中注释位置 | 方向键（按住 `Shift` 每次 10pt） |
 | 全屏演示 | `F11`，`Esc` 退出 |
 | 选择 / 抓手 | `V` / `H` |
@@ -63,23 +65,27 @@ npm run dist             # 出安装包 → dist/minipdf_1.2.1_setup.exe
 
 | Acrobat 的能力 | MiniPDF | 说明 |
 |---|---|---|
-| 打开/多标签/缩略图/书签/附件/属性 | ✅ | 书签读原文件的 outline；附件可导出 |
+| 打开/多标签/主页/工具中心/缩略图/书签/附件/属性 | ✅ | 顶部固定「主页 / 工具中心」系统标签；缩略图懒渲染与 Shift 连选；书签读原文件 outline；附件可导出 |
+| 单页 / 连续 / 双页对开与阅读模式 | ✅ | `#layoutModes` 切换 `single / continuous / spread`，支持 `Ctrl+H` 沉浸阅读模式 |
 | 文本选择、复制、跨页搜索 | ✅ | pdf.js 文本层，命中矩形来自 text item，不是截图比对 |
-| 高亮 / 下划线 / 删除线 / 便签 / 手绘 / 矩形 / 箭头 | ✅ | 写成**标准 PDF 注释**（QuadPoints / InkList / Line），别的阅读器也认 |
+| 高亮 / 下划线 / 删除线 / 便签 / 手绘 / 矩形 / 椭圆 / 直线 / 箭头 / 橡皮擦 | ✅ | 写成**标准 PDF 注释**（QuadPoints / InkList / Square / Circle / Line），支持多行分段渲染与橡皮擦涂抹删除手绘；评论面板支持筛选/排序/搜索/编辑/导出 |
+| 图章与填写签名快捷标记（✓/✗/○/—/•） | ✅ | 5 种预置 + 自定义图章与日期；快捷标记写入页面内容流 XObject |
 | 文本框 / 签名 / 图片 | ✅ | 栅格化写进页面内容流：中文不乱码、打印一致；自动换行、框高自动增长、可拖可删、图片按原比例放置；文字可改字体/字号/颜色/字形/对齐/间距/缩放，图片可翻转旋转裁剪替换 |
-| 表单填写（文本/复选/单选/下拉） | ✅ | 覆盖式输入框 + 写回 AcroForm 字段 `/V` |
-| 组织页面（旋转/删除/拖动排序/插入/提取） | ✅ | 重写页面树，会话内 12 步撤销 |
-| 合并 / 拆分 | ✅ | 合并追加到当前文档；拆分按固定页数落盘 |
-| 导出图片 / 纯文本 | ✅ | PNG 150 DPI 逐页；文本按页分段 |
+| 表单填写与准备表单 | ✅ | 填写现有字段并写回 `/V`；新增文本框 / 复选框 / 下拉框（`pdf-lib` AcroForm），支持清空、导出与导入 JSON |
+| 组织页面（全画布网格 / 旋转 / 删除 / 拖动排序 / 插入空白页 / 裁剪 / 替换 / 提取） | ✅ | 全画布网格与左侧缩略图双入口，重写页面树，会话内 12 步撤销 |
+| 创建 PDF（空白 / 图片 / 文本）与合并文件 | ✅ | 独立全画布视图：空白页、多图转 PDF、纯文本转 PDF、多文件拖拽合并 |
+| 比较文件 | ✅ | 独立全画布视图：逐页像素差异比对并高亮变化页 |
+| 水印 / 页眉页脚 / 文档背景 / 贝茨编号 | ✅ | 前置 `/Contents` 底层背景不遮挡正文；贝茨编号支持前缀/起始号/位数 |
+| 拆分 / 导出图片 / 纯文本 | ✅ | 拆分按固定页数落盘；PNG 150 DPI 逐页；文本按页分段 |
 | 优化（压缩） | ✅ | 逐页重采样为 JPEG 后重组，报告前后体积与省下的百分比 |
-| 真修订（Redaction） | ✅ | 受影响页栅格化 + 黑框覆盖，底层文字与矢量一并消失（实测文本长度 767 → 0） |
+| 真修订（Redaction）与清理文档 | ✅ | 受影响页栅格化 + 黑框覆盖（实测文本长度 767 → 0）；清理文档可移除元数据与注释 |
 | 打印 | ✅ | 按 PDF 点尺寸排版后交给系统打印对话框 |
 | 编辑正文（重排文字） | ❌ | PDF 没有回流概念；只做覆盖式添加文字/图片 |
 | 扫描与 OCR | ❌ | 没接 OCR 引擎，不假装能做 |
 | 加密/权限（AES） | ❌ | pdf-lib 不提供加密写入；宁可空着，也不做假密码壳 |
+| Word/Excel/PPT 互转与云协作/PKI 证书 | ❌ | 无转换引擎与云端服务，未实现 |
 | 测量工具 | ✅ | 页面拖拽测距，支持 `mm / cm / in / pt` 实时换算并写入标准 `Line` 注释 |
-| 动作向导 / 比较文档 | ❌ | 未实现 |
-| 已有注释的再编辑 | 部分 | 会读出来列在「注释」面板并标注「文件内」；`MiniPDF` 自己写的可删，其他程序写的不支持删除 |
+| 已有注释的再编辑 | 部分 | 会读出来列在「注释」面板并标注「文件内」；`MiniPDF` 自己写的可按 `/NM` 安全删除，其他程序写的不支持删除 |
 
 ### 编辑（1.0.2：文字格式全了，也真的写进文件了）
 
@@ -143,7 +149,10 @@ MINIPDF_SCENE=savedview MINIPDF_SMOKE=build/shot.png npm start
 | `text-save` | 改完存盘再读回 | 页面里 7883 个红色像素、1 个 Image XObject，重开后无编辑层残留 |
 | `img-props` | 图片：翻转 / 旋转 / 裁剪 | 水平翻转 `scaleX(-1)`；转 90° 后矩形 132×33 → 33×132、输出位图 `100×400`；裁掉左右各 25% 得 200×100、比例 2.0，左上角像素仍是原图蓝 |
 | `measure` | 页面拖拽测距与写回 | 拖拽 180px 得 `50.27 mm`（142.49pt），标尺角标显示一致，写回标准 `Line` 注释 1 条 |
-| `acrobat-ext` | 椭圆 / 图章 / 水印页眉页脚 / 裁剪 | `Circle` 注释写回识别、`stampXObjects: 1`、水印页眉页脚 `3` 个 XObject、`CropBox` `595×842 → 555×782` |
+| `acrobat-ext` | 椭圆 / 图章 / 水印页眉页脚 / 裁剪 | `Circle` 注释写回识别、`stampXObjects: 1`、水印页眉页脚 `3` 个 XObject、`CropBox` `595×842 → 555×782`、`rendered: 2` |
+| `v2-bugs` | 工具栏缩放 / 弹窗取消 / 图标 / 多行下划线 / 自有注释识别 | `zoomIncreased: true`、`modalCancelNull: true`、`barToolCount: 14`、`barBadIcons: []`、`multiUlSegs: 2`、`ownRemovable: true`、`savedAnnots: 2` |
+| `v2-ui` | 主页/工具中心/二级工具栏/双页对开/全画布组织页面 | `toolsViewOn: true`、`tcSections: 4`、`tcCards: 18`、`homeViewOn: true`、`subbarVisible: true`、`subbarBtns: 14`、`spreadActive: true`、`orgGridCards: 5` |
+| `v2-features` | 快捷标记 / 直线 / 底层背景 / 贝茨编号 / 准备表单 / 空白创建 / 比较 / 文档清理 | `markXObjects: 2`、`lineSaved: true`、`bgTextPreserved: true`、`bgContentsIsArray: true`、`batesXObjects: 1`、`formTextBack: "Alice"`、`formCheckBack: true`、`pdfjsFieldNames: ["v2User","v2Agree"]`、`blankPages: 2`、`compareChangedPages: 5`、`sanitizedTitle: ""` |
 | `edit-clean` / `edit-saved` / `edit-zoom` | 空白区加字 → 存 → 重开 | 三行中文完整、行距 1.32 一致、300% 下清晰无裁切 |
 
 ---
@@ -185,11 +194,12 @@ electron/preload.cjs   contextBridge，只暴露必要方法（contextIsolation 
 app/index.html         外壳结构：标题栏/工具栏/侧栏/阅读区/工具面板/状态栏
 app/css/app.css        双主题（浅色 / 深色），Acrobat 风格的画布与面板层次
 app/js/engine.mjs      pdf.js 封装：载入、页信息、渲染、文本层、挂件、书签、附件
-app/js/viewer.mjs      页面布局、懒渲染、缩放/旋转、选区→PDF 坐标、注释图层、表单图层、搜索高亮
-app/js/ops.mjs         pdf-lib 写操作：注释、表单、旋转/删除/移动/插入/提取/拆分、栅格化压缩与修订
-app/js/app.mjs         状态机、文档读写、页面操作与入口初始化
+app/js/viewer.mjs      页面布局（单页/连续/双页对开）、懒渲染、滚动条稳定缩放、选区→PDF 坐标、注释图层、表单图层、搜索高亮
+app/js/ops.mjs         pdf-lib 写操作：注释、快捷标记、水印/页眉页脚/背景/贝茨、准备表单、新建 PDF、文档清理、页面编排、栅格化压缩与修订
+app/js/app.mjs         状态机、系统标签与视图路由、文档读写、页面操作与入口初始化
+app/js/views.mjs       Acrobat 工具中心、上下文二级工具栏（#subbar）、全画布组织页面/比较文件/合并文件/创建 PDF 视图
 app/js/menus.mjs       顶部菜单栏与弹出菜单控制
-app/js/panels.mjs      右侧格式/对象属性/测量工具面板
+app/js/panels.mjs      右侧格式/对象属性/测量/图章/水印背景贝茨/准备表单面板
 app/js/bridge.mjs      Agent 桥（REA GUI 协议骨架）
 app/js/smoke.mjs       无头自检场景钩子（MINIPDF_SCENE）
 app/vendor/            pdf.js 4.10 运行资源（含 cmaps / standard_fonts）、pdf-lib 1.17 UMD
@@ -268,7 +278,6 @@ node tools/make-icon.mjs   # 重画图标
 | OCR | 未实现 | 需要 tesseract 之类的引擎与语言包，本版不塞半个进去 |
 | 正文重排编辑 | 未实现 | PDF 是绘图指令不是流式文本；只做覆盖式添加 |
 | 外部注释删除 | 不支持 | 其他程序写的注释没有 `/NM`，无法安全定位；界面会明确提示 |
-| 双页/连续对开 | 未实现 | 单页连续滚动已覆盖主要阅读场景 |
 | 文件关联 | 未做 | 安装器不抢 `.pdf` 默认程序；可用「打开方式」选择 MiniPDF |
 
 ---

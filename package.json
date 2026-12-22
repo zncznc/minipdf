@@ -1,12 +1,12 @@
 {
   "name": "@zncznc/minipdf",
   "productName": "MiniPDF",
-  "version": "1.2.1",
-  "description": "MiniPDF — 复刻 Acrobat 工作流的 PDF 阅读 / 注释 / 页面编排桌面应用",
+  "version": "2.0.0",
+  "description": "MiniPDF — 复刻 Acrobat DC 工作流的 PDF 阅读 / 注释 / 编辑 / 表单 / 比较 / 合并 / 页面编排 / 真修订桌面应用",
   "main": "electron/main.cjs",
   "repository": {
     "type": "git",
-    "url": "https://github.com/zncznc/minipdf.git"
+    "url": "git+https://github.com/zncznc/minipdf.git"
   },
   "publishConfig": {
     "registry": "https://npm.pkg.github.com"

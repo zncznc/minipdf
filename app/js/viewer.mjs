@@ -1,10 +1,15 @@
 import { h, clamp, uid } from './util.mjs';
 import { getPageViewport, renderPage, renderTextLayer, getWidgets } from './engine.mjs';
-import { renderTextBox, textBoxHeight, stampToPng } from './ops.mjs';
+import { renderTextBox, textBoxHeight, stampToPng, markToPng, MARK_TYPES } from './ops.mjs';
 import { icon } from './icons.mjs';
 
 const SEL_TOOLS = new Set(['highlight', 'underline', 'strikeout']);
-const DRAW_TOOLS = new Set(['rect', 'circle', 'arrow', 'ink', 'note', 'freetext', 'textbox', 'sign', 'image', 'stamp', 'redact', 'measure']);
+const DRAW_TOOLS = new Set([
+  'rect', 'circle', 'arrow', 'line', 'ink', 'eraser', 'note', 'freetext', 'textbox',
+  'sign', 'image', 'stamp', 'redact', 'measure',
+  'checkmark', 'cross', 'circlemark', 'linemark', 'dotmark',
+  'form_text', 'form_check', 'form_dropdown',
+]);
 const COLOR_DEFAULT = '#ffe14d';
 
 export class Viewer {
@@ -17,6 +22,7 @@ export class Viewer {
     this.scaleMode = 'fit-width';
     this.fitValue = 0;
     this.viewRotation = 0;
+    this.layoutMode = 'continuous'; // single | continuous | spread
     this.tool = 'select';
     this.selectedId = null;
     this.drag = null;
@@ -109,16 +115,33 @@ export class Viewer {
 
   computeFitScale(mode) {
     if (!this.doc) return 1;
-    const availW = Math.max(240, this.viewerEl.clientWidth - 58);
+    const isSpread = this.layoutMode === 'spread';
+    const availW = Math.max(240, this.viewerEl.clientWidth - (isSpread ? 72 : 58));
     const availH = Math.max(240, this.viewerEl.clientHeight - 52);
     if (mode === 'fit-page') {
       const p = this.doc.pages[this.currentIndex()] || this.doc.pages[0];
       const s1 = this.rotatedSize(p, this.viewRotation, 1);
-      return Math.min(availW / s1.w, availH / s1.h);
+      const pw = isSpread ? s1.w * 2 : s1.w;
+      return Math.min(availW / pw, availH / s1.h);
     }
     let maxW = 0;
     for (const p of this.doc.pages) maxW = Math.max(maxW, this.rotatedSize(p, this.viewRotation, 1).w);
-    return availW / Math.max(1, maxW);
+    return availW / Math.max(1, isSpread ? maxW * 2 : maxW);
+  }
+
+  setLayoutMode(mode) {
+    this.layoutMode = ['single', 'continuous', 'spread'].includes(mode) ? mode : 'continuous';
+    this.pagesEl.classList.toggle('spread', this.layoutMode === 'spread');
+    this.pagesEl.classList.toggle('single', this.layoutMode === 'single');
+    this.applyPageVisibility(this.currentIndex());
+    if (this.doc) this.applyScale(this.scaleMode, this.fitValue, { keepAnchor: true });
+  }
+
+  applyPageVisibility(activeIdx) {
+    const isSingle = this.layoutMode === 'single';
+    this.pageEls.forEach((p, i) => {
+      p.style.display = isSingle && i !== activeIdx ? 'none' : '';
+    });
   }
 
   resolveScale() {
@@ -152,18 +175,36 @@ export class Viewer {
       this.pageEls.push(el);
       this.observer.observe(el);
     }
+    if (this.scaleMode !== 'custom') {
+      const settled = this.resolveScale();
+      if (Math.abs(settled - this.scale) > 0.005) {
+        this.scale = settled;
+        for (let i = 0; i < this.pageEls.length; i++) {
+          const size = this.rotatedSize(doc.pages[i], this.viewRotation, this.scale);
+          this.pageEls[i].style.width = Math.round(size.w) + 'px';
+          this.pageEls[i].style.height = Math.round(size.h) + 'px';
+        }
+      }
+    }
+    this._lastW = this.viewerEl.clientWidth;
     this.applyToolClass();
+    this.pagesEl.classList.toggle('spread', this.layoutMode === 'spread');
+    this.pagesEl.classList.toggle('single', this.layoutMode === 'single');
+    this.applyPageVisibility(ui?.pageIndex || 0);
     this.cb.onZoom?.(this.scale, this.scaleMode);
 
     if (ui && ui.pageIndex > 0) {
       requestAnimationFrame(() => this.goToPage(ui.pageIndex + 1, { instant: true }));
     }
-    requestAnimationFrame(() => {
+    const kickoff = () => {
+      if (this.doc !== doc) return;
       this.updateCurrentPage(true);
       this.renderVisible();
       this.renderAnnotations();
       this.renderSearchHits();
-    });
+    };
+    setTimeout(kickoff, 0);
+    requestAnimationFrame(kickoff);
   }
 
   async applyScale(mode, value, { keepAnchor = false } = {}) {
@@ -330,7 +371,8 @@ export class Viewer {
     const idx = clamp((n | 0) - 1, 0, this.doc.numPages - 1);
     const el = this.pageEls[idx];
     if (!el) return;
-    this.viewerEl.scrollTo({ top: Math.max(0, el.offsetTop - 18), behavior: instant ? 'auto' : 'smooth' });
+    this.applyPageVisibility(idx);
+    this.viewerEl.scrollTo({ top: this.layoutMode === 'single' ? 0 : Math.max(0, el.offsetTop - 18), behavior: instant ? 'auto' : 'smooth' });
     this.pageEls.forEach((p, i) => p.classList.toggle('active', i === idx));
     if (this.doc.ui) this.doc.ui.pageIndex = idx;
     this._lastPage = idx;
@@ -615,6 +657,15 @@ export class Viewer {
       }
       return;
     }
+    if (this.tool === 'eraser') {
+      const targetInk = e.target.closest('.annot.ink');
+      if (targetInk && targetInk.dataset.id) {
+        e.preventDefault();
+        this.cb.onDeleteAnnot?.(targetInk.dataset.id);
+      }
+      this.drag = { kind: 'erase', pageEl: hit.el };
+      return;
+    }
     if (!DRAW_TOOLS.has(this.tool)) return;
     if (!hit.el._vp) return;
     e.preventDefault();
@@ -626,13 +677,17 @@ export class Viewer {
   onPointerMove(e) {
     if (!this.drag) return;
     const d = this.drag;
+    if (d.kind === 'erase') {
+      const hitEl = document.elementFromPoint(e.clientX, e.clientY)?.closest?.('.annot.ink');
+      if (hitEl && hitEl.dataset.id) this.cb.onDeleteAnnot?.(hitEl.dataset.id);
+      return;
+    }
     if (d.kind === 'annot-move') {
-      const pr = d.el.getBoundingClientRect();
       const px = e.clientX - d.startX;
       const py = e.clientY - d.startY;
       d.el.style.transform = `translate(${px}px, ${py}px)`;
-      d.dx = px / pr.width;
-      d.dy = py / pr.height;
+      d.px = px;
+      d.py = py;
       return;
     }
     const p = this.localPoint(d.pageEl, e.clientX, e.clientY);
@@ -644,6 +699,7 @@ export class Viewer {
     if (!this.drag) return;
     const d = this.drag;
     this.drag = null;
+    if (d.kind === 'erase') return;
     if (d.kind === 'annot-move') {
       this.finishAnnotMove(d);
       return;
@@ -666,15 +722,16 @@ export class Viewer {
     const pageInfo = this.doc.pages[hit.idx];
     const base = { page, color: this.cb.getColor?.() || COLOR_DEFAULT, author: '我', ts: Date.now() };
 
-    if (tool === 'note' || tool === 'freetext' || tool === 'textbox' || tool === 'sign' || tool === 'image' || tool === 'stamp') {
+    if (tool === 'note' || tool === 'freetext' || tool === 'textbox' || tool === 'sign' || tool === 'image' || tool === 'stamp' || MARK_TYPES.has(tool)) {
       const isText = tool === 'textbox' || tool === 'freetext';
+      const isMark = MARK_TYPES.has(tool);
       const st = isText ? (this.cb.getTextStyle?.() || {}) : null;
       const fsPt = (st && st.fontSize) || this.cb.getFontSize?.() || 12;
       // 图片/签名按原始宽高比放，不然手写字会被拉扁
       const ratio = isText ? null : (this.cb.getAssetRatio?.() || 2.6);
       const stamp = tool === 'stamp' ? (this.cb.getStamp?.() || { label: '已批准', color: '#d7373f', withDate: true }) : null;
-      const wPt = tool === 'note' ? 18 : isText ? 190 : tool === 'stamp' ? 136 : 132;
-      const hPt = tool === 'note' ? 18 : isText ? Math.max(18, fsPt * 1.7) : tool === 'stamp' ? (stamp.withDate ? 47 : 37) : Math.max(10, wPt / ratio);
+      const wPt = tool === 'note' ? 18 : isMark ? 22 : isText ? 190 : tool === 'stamp' ? 136 : 132;
+      const hPt = tool === 'note' ? 18 : isMark ? 22 : isText ? Math.max(18, fsPt * 1.7) : tool === 'stamp' ? (stamp.withDate ? 47 : 37) : Math.max(10, wPt / ratio);
       // 别让框跑到页面外面去
       const pw = pageInfo?.w || 612;
       const ph = pageInfo?.h || 792;
@@ -686,7 +743,7 @@ export class Viewer {
       const partial = {
         ...base,
         type: isText ? 'textbox' : tool,
-        color: stamp ? stamp.color : base.color,
+        color: stamp ? stamp.color : isMark ? (this.cb.getColor?.() || '#111111') : base.color,
         rects: [[x1, y1, x2, y2]],
         content: stamp ? stamp.label : '',
         subtext: stamp && stamp.withDate ? today : '',
@@ -695,13 +752,13 @@ export class Viewer {
         redact: false,
       };
       if (isText) {
-        // 文字颜色跟着「格式」面板走，不跟注释色走
         delete partial.color;
         partial.fontSize = fsPt;
       } else {
         partial.fontSize = this.cb.getFontSize?.() || 12;
       }
       this.cb.onCreateAnnot?.(partial);
+      if (!isText && !this.cb.isSticky?.()) this.cb.onDrawDone?.(tool);
       return;
     }
 
@@ -812,12 +869,21 @@ export class Viewer {
     else if (d.tool === 'rect') this.cb.onCreateAnnot?.({ ...base, type: 'rect', rects: [rect], strokeWidth: sw });
     else if (d.tool === 'circle') this.cb.onCreateAnnot?.({ ...base, type: 'circle', rects: [rect], strokeWidth: sw });
     else if (d.tool === 'arrow') this.cb.onCreateAnnot?.({ ...base, type: 'arrow', rects: [rect], points: [a, b], strokeWidth: sw });
+    else if (d.tool === 'line') this.cb.onCreateAnnot?.({ ...base, type: 'line', rects: [rect], points: [a, b], strokeWidth: sw });
+    else if (d.tool.startsWith('form_')) {
+      const fieldType = d.tool.replace('form_', '');
+      const fRect = fieldType === 'check'
+        ? [rect[0], rect[1], rect[0] + Math.max(16, Math.min(24, rect[2] - rect[0])), rect[1] + Math.max(16, Math.min(24, rect[3] - rect[1]))]
+        : [rect[0], rect[1], Math.max(rect[2], rect[0] + 90), Math.max(rect[3], rect[1] + 22)];
+      this.cb.onCreateFormField?.({ page: d.page, rect: fRect, fieldType });
+    }
+    if (!this.cb.isSticky?.() && !['redact'].includes(d.tool)) this.cb.onDrawDone?.(d.tool);
   }
 
   startAnnotMove(e, annotEl) {
     const a = this.doc.annots.find((x) => x.id === annotEl.dataset.id);
     // 已经写进文件的不再挪（字节里已有它）
-    if (!a || a.inFile || !['note', 'textbox', 'image', 'sign', 'stamp', 'rect', 'circle'].includes(a.type)) return;
+    if (!a || a.inFile || !['note', 'textbox', 'image', 'sign', 'stamp', 'rect', 'circle', ...MARK_TYPES].includes(a.type)) return;
     this.drag = {
       kind: 'annot-move', id: a.id, el: annotEl, startX: e.clientX, startY: e.clientY,
       orig: a.rects[0].slice(), pageEl: annotEl.closest('.page'), dx: 0, dy: 0,
@@ -828,7 +894,7 @@ export class Viewer {
   /* 用方向键微调位置：1pt，按住 Shift 是 10pt */
   nudge(id, dx, dy) {
     const a = this.doc?.annots.find((x) => x.id === id);
-    if (!a || a.inFile || !['note', 'textbox', 'image', 'sign', 'stamp', 'rect', 'circle'].includes(a.type)) return;
+    if (!a || a.inFile || !['note', 'textbox', 'image', 'sign', 'stamp', 'rect', 'circle', ...MARK_TYPES].includes(a.type)) return;
     a.rects = a.rects.map((r) => [r[0] + dx, r[1] + dy, r[2] + dx, r[3] + dy]);
     if (a.points) a.points = a.points.map((p) => [p[0] + dx, p[1] + dy]);
     this.cb.onAnnotChanged?.(a.id);
@@ -839,9 +905,12 @@ export class Viewer {
     d.el.style.transform = '';
     const a = this.doc.annots.find((x) => x.id === d.id);
     if (!a) return;
-    const pr = this.pageEls[a.page - 1].getBoundingClientRect();
-    const ddx = d.dx * (a.rects[0][2] - a.rects[0][0]);
-    const ddy = -d.dy * (a.rects[0][3] - a.rects[0][1]);
+    const vp = this.pageEls[a.page - 1]?._vp;
+    if (!vp || (Math.abs(d.px || 0) < 1 && Math.abs(d.py || 0) < 1)) return;
+    const p0 = vp.convertToPdfPoint(0, 0);
+    const p1 = vp.convertToPdfPoint(d.px || 0, d.py || 0);
+    const ddx = p1[0] - p0[0];
+    const ddy = p1[1] - p0[1];
     if (Math.abs(ddx) < 0.5 && Math.abs(ddy) < 0.5) return;
     a.rects[0] = [d.orig[0] + ddx, d.orig[1] + ddy, d.orig[2] + ddx, d.orig[3] + ddy];
     if (a.points) a.points = a.points.map((p) => [p[0] + ddx, p[1] + ddy]);
@@ -865,16 +934,27 @@ export class Viewer {
     const page = idx + 1;
     layer.replaceChildren();
     const list = this.doc.annots.filter((a) => a.page === page && !a.inFile);
-    const svgNeeded = list.some((a) => a.type === 'ink' || a.type === 'arrow');
-    let svg = null;
-    if (svgNeeded) {
-      svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-      svg.setAttribute('width', '100%');
-      svg.setAttribute('height', '100%');
-      svg.style.cssText = 'position:absolute;inset:0;overflow:visible;pointer-events:none';
-      layer.append(svg);
+    for (const a of list) layer.append(this.annotEl(a, vp));
+    const newFields = (this.doc.newFields || []).filter((f) => f.page === page);
+    for (const f of newFields) {
+      const rr = vp.convertToViewportRectangle(f.rect);
+      const box = h('div', {
+        class: 'annot form-draft' + (this.selectedId === f.id ? ' selected' : ''),
+        dataset: { id: f.id, type: 'form_draft' },
+        style: {
+          left: Math.min(rr[0], rr[2]) + 'px', top: Math.min(rr[1], rr[3]) + 'px',
+          width: Math.abs(rr[2] - rr[0]) + 'px', height: Math.abs(rr[3] - rr[1]) + 'px',
+        },
+        text: f.fieldType === 'check' ? '☑' : f.fieldType === 'dropdown' ? `${f.name} ▾` : f.name,
+      });
+      box.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        this.selectedId = f.id;
+        this.cb.onSelect?.(f.id);
+        this.renderAnnotations();
+      });
+      layer.append(box);
     }
-    for (const a of list) layer.append(this.annotEl(a, vp, svg));
     const reds = (this.doc.redacts || []).filter((r) => r.page === page);
     for (const r of reds) {
       const rr = vp.convertToViewportRectangle(r.rect);
@@ -903,9 +983,29 @@ export class Viewer {
         });
       }
     } else if (a.type === 'underline') {
-      el = h('div', { class: 'annot ul', style: { left: left + 'px', top: top + 'px', width: w + 'px', height: hh + 'px', borderColor: color } });
+      if (a.rects.length > 1) {
+        el = h('div', { class: 'annot ul-group', style: { left: '0', top: '0', width: '100%', height: '100%', background: 'transparent', pointerEvents: 'none' } });
+        a.rects.forEach((rect) => {
+          const q = vp.convertToViewportRectangle(rect);
+          el.append(h('div', { class: 'ul-seg', style: { position: 'absolute', left: Math.min(q[0], q[2]) + 'px', top: Math.min(q[1], q[3]) + 'px', width: Math.abs(q[2] - q[0]) + 'px', height: Math.abs(q[3] - q[1]) + 'px', borderBottom: `2px solid ${color}` } }));
+        });
+      } else {
+        el = h('div', { class: 'annot ul', style: { left: left + 'px', top: top + 'px', width: w + 'px', height: hh + 'px', borderColor: color } });
+      }
     } else if (a.type === 'strikeout') {
-      el = h('div', { class: 'annot strike', style: { left: left + 'px', top: top + 'px', width: w + 'px', height: hh + 'px', color } });
+      if (a.rects.length > 1) {
+        el = h('div', { class: 'annot strike-group', style: { left: '0', top: '0', width: '100%', height: '100%', background: 'transparent', pointerEvents: 'none' } });
+        a.rects.forEach((rect) => {
+          const q = vp.convertToViewportRectangle(rect);
+          const cy = Math.min(q[1], q[3]) + Math.abs(q[3] - q[1]) / 2;
+          el.append(h('div', { class: 'strike-seg', style: { position: 'absolute', left: Math.min(q[0], q[2]) + 'px', top: cy + 'px', width: Math.abs(q[2] - q[0]) + 'px', borderTop: `2px solid ${color}` } }));
+        });
+      } else {
+        el = h('div', { class: 'annot strike', style: { left: left + 'px', top: top + 'px', width: w + 'px', height: hh + 'px', color } });
+      }
+    } else if (MARK_TYPES.has(a.type)) {
+      const url = a.dataUrl || (a.dataUrl = markToPng(a.type, color));
+      el = h('img', { class: 'annot img mark', src: url, style: { left: left + 'px', top: top + 'px', width: w + 'px', height: hh + 'px' } });
     } else if (a.type === 'note') {
       el = h('div', { class: 'annot note', title: a.content || '便签', html: icon('comment', 14), style: { left: left + 'px', top: top + 'px', background: color } });
     } else if (a.type === 'rect') {
@@ -979,7 +1079,8 @@ export class Viewer {
       hit.style.cursor = 'pointer';
       svg2.append(path, hit);
       el.append(svg2);
-    } else if (a.type === 'arrow') {
+    } else if (a.type === 'arrow' || a.type === 'line') {
+      const isLine = a.type === 'line';
       el = h('div', { class: 'annot arrow', style: { left: left + 'px', top: top + 'px', width: Math.max(2, w) + 'px', height: Math.max(2, hh) + 'px', pointerEvents: 'none' } });
       const p1 = vp.convertToViewportPoint(a.points[0][0], a.points[0][1]);
       const p2 = vp.convertToViewportPoint(a.points[1][0], a.points[1][1]);
@@ -992,7 +1093,7 @@ export class Viewer {
       line.setAttribute('stroke', color);
       line.setAttribute('stroke-width', String(a.strokeWidth || 2));
       line.setAttribute('fill', 'none');
-      line.setAttribute('marker-end', `url(#arw-${a.id})`);
+      if (!isLine) line.setAttribute('marker-end', `url(#arw-${a.id})`);
       const hit = document.createElementNS(ns, 'path');
       hit.setAttribute('d', d);
       hit.setAttribute('fill', 'none');
@@ -1000,20 +1101,24 @@ export class Viewer {
       hit.setAttribute('stroke-width', '14');
       hit.style.pointerEvents = 'stroke';
       hit.style.cursor = 'pointer';
-      const defs = document.createElementNS(ns, 'defs');
-      const marker = document.createElementNS(ns, 'marker');
-      marker.setAttribute('id', `arw-${a.id}`);
-      marker.setAttribute('markerWidth', '8');
-      marker.setAttribute('markerHeight', '8');
-      marker.setAttribute('refX', '6');
-      marker.setAttribute('refY', '3');
-      marker.setAttribute('orient', 'auto');
-      const tip = document.createElementNS(ns, 'path');
-      tip.setAttribute('d', 'M0,0 L6,3 L0,6 Z');
-      tip.setAttribute('fill', color);
-      marker.append(tip);
-      defs.append(marker);
-      svg2.append(defs, line, hit);
+      if (!isLine) {
+        const defs = document.createElementNS(ns, 'defs');
+        const marker = document.createElementNS(ns, 'marker');
+        marker.setAttribute('id', `arw-${a.id}`);
+        marker.setAttribute('markerWidth', '8');
+        marker.setAttribute('markerHeight', '8');
+        marker.setAttribute('refX', '6');
+        marker.setAttribute('refY', '3');
+        marker.setAttribute('orient', 'auto');
+        const tip = document.createElementNS(ns, 'path');
+        tip.setAttribute('d', 'M0,0 L6,3 L0,6 Z');
+        tip.setAttribute('fill', color);
+        marker.append(tip);
+        defs.append(marker);
+        svg2.append(defs, line, hit);
+      } else {
+        svg2.append(line, hit);
+      }
       el.append(svg2);
     } else if (a.type === 'measure') {
       el = h('div', { class: 'annot measure', style: { left: left + 'px', top: top + 'px', width: Math.max(2, w) + 'px', height: Math.max(2, hh) + 'px', pointerEvents: 'none' } });
@@ -1082,6 +1187,7 @@ export class Viewer {
           inp = h('textarea', { style: { left: left + 'px', top: top + 'px', width: width + 'px', height: height + 'px' } });
           inp.value = val;
         }
+        inp.addEventListener('input', () => this.cb.onField?.(key, inp.value));
         inp.addEventListener('change', () => this.cb.onField?.(key, inp.value));
       } else if (w.fieldType === 'Btn' && w.checkBox) {
         inp = h('input', { type: 'checkbox', style: { left: left + 'px', top: top + 'px', width: Math.min(18, width) + 'px', height: Math.min(18, height) + 'px' } });

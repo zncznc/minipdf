@@ -49,12 +49,13 @@ function annotDict(pdfDoc, page, a) {
       InkList: [a.points.flatMap((p) => [p[0], p[1]])],
       ...contents,
     });
-  } else if (a.type === 'arrow' || a.type === 'measure') {
+  } else if (a.type === 'arrow' || a.type === 'measure' || a.type === 'line') {
     const isMeasure = a.type === 'measure';
+    const isLine = a.type === 'line';
     dict = ctx.obj({
       ...common, Subtype: 'Line', C: colorArr(a.color),
       L: [a.points[0][0], a.points[0][1], a.points[1][0], a.points[1][1]],
-      LE: [PDFName.of(isMeasure ? 'Butt' : 'None'), PDFName.of(isMeasure ? 'Butt' : 'OpenArrow')],
+      LE: [PDFName.of(isMeasure ? 'Butt' : 'None'), PDFName.of(isMeasure ? 'Butt' : isLine ? 'None' : 'OpenArrow')],
       BS: { W: a.strokeWidth || (isMeasure ? 1.5 : 2), S: 'S' },
       ...contents,
     });
@@ -394,10 +395,11 @@ export async function savePdf(bytes, annots = [], fields = {}, opts = {}) {
   const vectorAnnots = [];
   for (const a of annots) {
     if (!pages[a.page - 1]) continue;
-    if (a.type === 'textbox' || a.type === 'image' || a.type === 'sign' || a.type === 'stamp') {
+    if (BAKED_TYPES.has(a.type)) {
       let dataUrl = null;
       if (a.type === 'textbox') dataUrl = textboxToPng(a, 3);
       else if (a.type === 'stamp') dataUrl = stampToPng(a.content || '已批准', a.color || '#d7373f', a.subtext || '');
+      else if (MARK_TYPES.has(a.type)) dataUrl = markToPng(a.type, a.color || '#111111');
       else dataUrl = await transformRaster(a.dataUrl, a);
       if (dataUrl) {
         // 文本框默认先在底下铺一层白，盖住被替换的原文；否则新旧文字叠在一起没法看
@@ -716,6 +718,68 @@ export async function cropPdfPages(bytes, indices, margins = {}) {
   return pdfDoc.save();
 }
 
+export const MARK_TYPES = new Set(['checkmark', 'cross', 'circlemark', 'linemark', 'dotmark']);
+export const BAKED_TYPES = new Set(['textbox', 'image', 'sign', 'stamp', ...MARK_TYPES]);
+
+/** 渲染填写和签名快捷符号（对齐 Acrobat fillsign.aapp1） */
+export function markToPng(type, color = '#111111') {
+  const s = 96;
+  const c = document.createElement('canvas');
+  c.width = s; c.height = s;
+  const ctx = c.getContext('2d');
+  ctx.strokeStyle = color;
+  ctx.fillStyle = color;
+  ctx.lineWidth = 9;
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+  if (type === 'checkmark') {
+    ctx.beginPath(); ctx.moveTo(18, 52); ctx.lineTo(40, 74); ctx.lineTo(78, 26); ctx.stroke();
+  } else if (type === 'cross') {
+    ctx.beginPath(); ctx.moveTo(22, 22); ctx.lineTo(74, 74); ctx.moveTo(74, 22); ctx.lineTo(22, 74); ctx.stroke();
+  } else if (type === 'circlemark') {
+    ctx.lineWidth = 7;
+    ctx.beginPath(); ctx.arc(48, 48, 34, 0, Math.PI * 2); ctx.stroke();
+  } else if (type === 'linemark') {
+    ctx.beginPath(); ctx.moveTo(12, 48); ctx.lineTo(84, 48); ctx.stroke();
+  } else if (type === 'dotmark') {
+    ctx.beginPath(); ctx.arc(48, 48, 20, 0, Math.PI * 2); ctx.fill();
+  }
+  return c.toDataURL('image/png');
+}
+
+/** 读取每页 /Annots 的 /NM、/T、/Subtype、/Rect，用于重开后识别 MiniPDF 自写注释 */
+export async function readAnnotNames(bytes) {
+  const pdfDoc = await loadDoc(bytes);
+  const ctx = pdfDoc.context;
+  const pages = pdfDoc.getPages();
+  const out = {};
+  pages.forEach((p, idx) => {
+    const arr = p.node.lookupMaybe(PDFName.of('Annots'), PDFArray);
+    if (!arr) return;
+    const list = [];
+    for (let i = 0; i < arr.size(); i++) {
+      const dict = ctx.lookup(arr.get(i));
+      if (!dict || !dict.get) continue;
+      const decode = (key) => {
+        const obj = dict.get(PDFName.of(key));
+        if (!obj) return '';
+        try { return obj.decodeText ? obj.decodeText() : (obj.asString ? obj.asString() : String(obj)); } catch { return ''; }
+      };
+      const nm = decode('NM');
+      const t = decode('T');
+      const subObj = dict.get(PDFName.of('Subtype'));
+      const subtype = subObj ? String(subObj).replace(/^\//, '') : '';
+      const rectArr = dict.lookupMaybe ? dict.lookupMaybe(PDFName.of('Rect'), PDFArray) : null;
+      const rect = rectArr && rectArr.size() === 4
+        ? [rectArr.get(0).asNumber(), rectArr.get(1).asNumber(), rectArr.get(2).asNumber(), rectArr.get(3).asNumber()]
+        : null;
+      list.push({ nm, t, subtype, rect });
+    }
+    if (list.length) out[idx + 1] = list;
+  });
+  return out;
+}
+
 /** 替换指定页（对齐 Acrobat pages.aapp1 ReplacePages） */
 export async function replacePage(bytes, targetIdx, otherBytes, sourceIdx = 0) {
   const base = await loadDoc(bytes);
@@ -726,4 +790,242 @@ export async function replacePage(bytes, targetIdx, otherBytes, sourceIdx = 0) {
   base.removePage(targetIdx);
   base.insertPage(targetIdx, copied);
   return base.save();
+}
+
+/** 在指定位置插入空白页 */
+export async function insertBlankPage(bytes, at, size = null) {
+  const pdfDoc = await loadDoc(bytes);
+  const n = pdfDoc.getPageCount();
+  let w = 595.28, h = 841.89;
+  if (size && size.w && size.h) { w = size.w; h = size.h; }
+  else if (n > 0) {
+    const ref = pdfDoc.getPages()[Math.max(0, Math.min(at - 1, n - 1))];
+    const sz = ref.getSize();
+    w = sz.width; h = sz.height;
+  }
+  const pos = Math.max(0, Math.min(at, n));
+  pdfDoc.insertPage(pos, [w, h]);
+  return pdfDoc.save();
+}
+
+/** 添加底层文档背景色（前置插入 /Contents 数组，不遮盖正文） */
+export async function addBackground(bytes, opts = {}) {
+  const { color = '#fff7e6', opacity = 0.35, pages = null } = opts;
+  const pdfDoc = await loadDoc(bytes);
+  const ctx = pdfDoc.context;
+  const [cr, cg, cb] = colorArr(color);
+  const op = Math.max(0, Math.min(1, Number(opacity) || 0.35));
+  // 与白色混合，避免依赖额外 ExtGState 字典
+  const r = cr * op + (1 - op);
+  const g = cg * op + (1 - op);
+  const b = cb * op + (1 - op);
+  const all = pdfDoc.getPages();
+  all.forEach((p, i) => {
+    if (pages && !pages.has(i)) return;
+    const { width, height } = p.getSize();
+    const bgStream = ctx.stream(`q ${r.toFixed(4)} ${g.toFixed(4)} ${b.toFixed(4)} rg 0 0 ${width.toFixed(2)} ${height.toFixed(2)} re f Q\n`);
+    const bgRef = ctx.register(bgStream);
+    const rawContents = p.node.get(PDFName.of('Contents'));
+    const arr = PDFArray.withContext(ctx);
+    arr.push(bgRef);
+    if (rawContents) {
+      const looked = ctx.lookup(rawContents);
+      if (looked instanceof PDFArray) {
+        for (let j = 0; j < looked.size(); j++) arr.push(looked.get(j));
+      } else {
+        arr.push(rawContents);
+      }
+    }
+    p.node.set(PDFName.of('Contents'), arr);
+  });
+  return pdfDoc.save({ useObjectStreams: true });
+}
+
+/** 添加贝茨编号（对齐 Acrobat pages.aapp1 BatesNumbering） */
+export async function addBatesNumbering(bytes, opts = {}) {
+  const { prefix = 'DOC-', start = 1, digits = 6, suffix = '', position = 'bottom-right', fontSize = 9, color = '#222222', margin = 20 } = opts;
+  const pdfDoc = await loadDoc(bytes);
+  const all = pdfDoc.getPages();
+  const sNum = Math.max(0, Math.floor(Number(start) || 1));
+  const dLen = Math.max(1, Math.min(12, Math.floor(Number(digits) || 6)));
+  for (let i = 0; i < all.length; i++) {
+    const p = all[i];
+    const { width, height } = p.getSize();
+    const label = `${prefix}${String(sNum + i).padStart(dLen, '0')}${suffix}`;
+    const scale = 3;
+    const wPt = Math.max(80, label.length * fontSize * 0.8 + 16);
+    const hPt = Math.max(16, fontSize * 1.8);
+    const c = document.createElement('canvas');
+    c.width = Math.round(wPt * scale);
+    c.height = Math.round(hPt * scale);
+    const ctx = c.getContext('2d');
+    ctx.scale(scale, scale);
+    ctx.fillStyle = color;
+    ctx.font = `600 ${fontSize}px "Cascadia Mono", Consolas, "Microsoft YaHei", monospace`;
+    ctx.textBaseline = 'middle';
+    const isRight = position.endsWith('right');
+    const isCenter = position.endsWith('center');
+    const isTop = position.startsWith('top');
+    ctx.textAlign = isRight ? 'right' : isCenter ? 'center' : 'left';
+    ctx.fillText(label, isRight ? wPt - 4 : isCenter ? wPt / 2 : 4, hPt / 2);
+    const img = await pdfDoc.embedPng(dataUrlBytes(c.toDataURL('image/png')));
+    const x = isRight ? width - margin - wPt : isCenter ? (width - wPt) / 2 : margin;
+    const y = isTop ? height - margin - hPt : margin;
+    p.drawImage(img, { x, y, width: wPt, height: hPt });
+  }
+  return pdfDoc.save({ useObjectStreams: true });
+}
+
+/** 新增 AcroForm 表单字段（对齐 Acrobat forms.aapp24） */
+export async function addFormFields(bytes, newFields = []) {
+  if (!newFields || !newFields.length) return bytes;
+  const pdfDoc = await loadDoc(bytes);
+  const form = pdfDoc.getForm();
+  const pages = pdfDoc.getPages();
+  for (const nf of newFields) {
+    const page = pages[(nf.page || 1) - 1];
+    if (!page || !nf.rect) continue;
+    const [x1, y1, x2, y2] = nf.rect;
+    const w = Math.max(12, x2 - x1);
+    const h = Math.max(12, y2 - y1);
+    const baseName = (nf.name || `field_${Date.now()}`).trim();
+    let name = baseName;
+    let seq = 1;
+    const existing = new Set(form.getFields().map((f) => f.getName()));
+    while (existing.has(name)) { name = `${baseName}_${seq++}`; }
+    if (nf.fieldType === 'check') {
+      const cb = form.createCheckBox(name);
+      cb.addToPage(page, { x: x1, y: y1, width: Math.min(w, h, 24), height: Math.min(w, h, 24) });
+      if (nf.defaultValue) cb.check();
+    } else if (nf.fieldType === 'dropdown') {
+      const dd = form.createDropdown(name);
+      const opts = (nf.options || '选项 1\n选项 2').split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+      dd.addOptions(opts.length ? opts : ['选项 1']);
+      dd.addToPage(page, { x: x1, y: y1, width: w, height: h });
+      if (nf.defaultValue && opts.includes(nf.defaultValue)) dd.select(nf.defaultValue);
+    } else {
+      const tf = form.createTextField(name);
+      if (nf.defaultValue) tf.setText(String(nf.defaultValue));
+      tf.addToPage(page, { x: x1, y: y1, width: w, height: h });
+    }
+  }
+  try { form.updateFieldAppearances(); } catch { /* 字体缺失时忽略 */ }
+  return pdfDoc.save({ useObjectStreams: true });
+}
+
+/** 文档清理（对齐 Acrobat redact.aapp24 SanitizeDocumentCmd） */
+export async function sanitizePdf(bytes, opts = {}) {
+  const { clearMeta = true, clearAnnots = false } = opts;
+  const pdfDoc = await loadDoc(bytes);
+  if (clearMeta) {
+    pdfDoc.setTitle('');
+    pdfDoc.setAuthor('');
+    pdfDoc.setSubject('');
+    pdfDoc.setKeywords([]);
+    pdfDoc.setCreator('');
+    pdfDoc.setProducer('');
+    try {
+      const infoRef = pdfDoc.context.trailerInfo.Info;
+      if (infoRef) {
+        const dict = pdfDoc.context.lookup(infoRef);
+        if (dict && dict.delete) {
+          for (const k of ['CreationDate', 'ModDate']) dict.delete(PDFName.of(k));
+        }
+      }
+      pdfDoc.catalog.delete(PDFName.of('Metadata'));
+    } catch { /* 某些 PDF 无 Metadata */ }
+  }
+  if (clearAnnots) {
+    for (const p of pdfDoc.getPages()) {
+      p.node.delete(PDFName.of('Annots'));
+    }
+  }
+  return pdfDoc.save({ useObjectStreams: true });
+}
+
+/** 创建空白 PDF */
+export async function createBlankPdf(opts = {}) {
+  const { count = 1, width = 595.28, height = 841.89 } = opts;
+  const out = await PDFDocument.create();
+  const n = Math.max(1, Math.min(200, Math.floor(Number(count) || 1)));
+  for (let i = 0; i < n; i++) out.addPage([width, height]);
+  out.setProducer(AUTHOR);
+  out.setCreationDate(new Date());
+  return out.save({ useObjectStreams: true });
+}
+
+/** 由多张图片创建 PDF（PNG/JPG/WebP） */
+export async function createPdfFromImages(dataUrls = []) {
+  const out = await PDFDocument.create();
+  for (const url of dataUrls) {
+    let pngUrl = url;
+    const isJpg = /^data:image\/jpe?g/.test(url);
+    const isPng = /^data:image\/png/.test(url);
+    let img;
+    if (isJpg) img = await out.embedJpg(dataUrlBytes(url));
+    else if (isPng) img = await out.embedPng(dataUrlBytes(url));
+    else {
+      const el = await loadImage(url);
+      const c = document.createElement('canvas');
+      c.width = el.naturalWidth || el.width;
+      c.height = el.naturalHeight || el.height;
+      c.getContext('2d').drawImage(el, 0, 0);
+      pngUrl = c.toDataURL('image/png');
+      img = await out.embedPng(dataUrlBytes(pngUrl));
+    }
+    const maxW = 595.28;
+    const scale = img.width > maxW ? maxW / img.width : 1;
+    const w = img.width * scale;
+    const h = img.height * scale;
+    const page = out.addPage([w, h]);
+    page.drawImage(img, { x: 0, y: 0, width: w, height: h });
+  }
+  out.setProducer(AUTHOR);
+  out.setCreationDate(new Date());
+  return out.save({ useObjectStreams: true });
+}
+
+/** 由纯文本分页创建 PDF（使用 canvas 位图保证中文 100% 清晰无乱码） */
+export async function createPdfFromText(text = '', opts = {}) {
+  const { width = 595.28, height = 841.89, fontSize = 12, margin = 48, lineHeight = 1.55, title = '' } = opts;
+  const out = await PDFDocument.create();
+  const contentW = width - margin * 2;
+  const contentH = height - margin * 2;
+  const lineH = fontSize * lineHeight;
+  const maxLines = Math.max(1, Math.floor(contentH / lineH));
+  const ctx = measureCtx();
+  ctx.font = `400 ${fontSize}px "Microsoft YaHei", "Segoe UI", sans-serif`;
+  const wrapped = [];
+  for (const para of String(text || '').replace(/\r\n/g, '\n').split('\n')) {
+    if (!para) { wrapped.push(''); continue; }
+    let line = '';
+    for (const ch of para) {
+      if (line && ctx.measureText(line + ch).width > contentW) {
+        wrapped.push(line);
+        line = ch;
+      } else { line += ch; }
+    }
+    if (line) wrapped.push(line);
+  }
+  if (!wrapped.length) wrapped.push('');
+  const scale = 2;
+  for (let i = 0; i < wrapped.length; i += maxLines) {
+    const chunk = wrapped.slice(i, i + maxLines);
+    const c = document.createElement('canvas');
+    c.width = Math.round(contentW * scale);
+    c.height = Math.round(contentH * scale);
+    const pctx = c.getContext('2d');
+    pctx.scale(scale, scale);
+    pctx.fillStyle = '#111111';
+    pctx.font = `400 ${fontSize}px "Microsoft YaHei", "Segoe UI", sans-serif`;
+    pctx.textBaseline = 'top';
+    chunk.forEach((ln, k) => pctx.fillText(ln, 0, k * lineH));
+    const img = await out.embedPng(dataUrlBytes(c.toDataURL('image/png')));
+    const page = out.addPage([width, height]);
+    page.drawImage(img, { x: margin, y: margin, width: contentW, height: contentH });
+  }
+  if (title) out.setTitle(title);
+  out.setProducer(AUTHOR);
+  out.setCreationDate(new Date());
+  return out.save({ useObjectStreams: true });
 }

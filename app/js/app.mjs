@@ -10,8 +10,12 @@ import { createMenuController } from './menus.mjs';
 import { createPanels } from './panels.mjs';
 import { registerBridge } from './bridge.mjs';
 import { registerSmoke } from './smoke.mjs';
+import {
+  renderToolsCenter, renderSubbar, renderOrganizeCanvas,
+  renderCompareCanvas, renderCombineCanvas, renderCreatePdfCanvas, comparePdfBytes,
+} from './views.mjs';
 
-const APP_VERSION = '1.2.1';
+const APP_VERSION = '2.0.0';
 const P = window.minipdf;
 
 /* ────────────────────────────────────────────────────────────
@@ -40,6 +44,13 @@ const S = {
   lastMeasure: null,
   strokeWidth: 2,
   stampPreset: { label: '已批准', color: '#2fb344', withDate: true },
+  viewMode: 'home',       // home | tools | doc | canvas
+  canvasMode: null,       // organize | compare | combine | create
+  stickyTool: false,
+  lastSelectedPage: -1,
+  commentFilter: 'all',
+  commentSort: 'page',
+  commentQuery: '',
 };
 
 const PALETTE = ['#ffe14d', '#ff9f1a', '#e8453c', '#2fb344', '#1473e6', '#8e5bd8', '#111111'];
@@ -104,15 +115,31 @@ const viewer = new Viewer({
   getStrokeWidth: () => S.strokeWidth || 2,
   getStamp: () => S.stampPreset,
   getMeasureUnit: () => S.measureUnit || 'mm',
+  isSticky: () => !!S.stickyTool,
+  onDrawDone: () => { if (S.tool !== 'select') setTool('select'); },
+  onCreateFormField: (nf) => {
+    const d = active;
+    if (!d) return;
+    if (!d.newFields) d.newFields = [];
+    const id = uid();
+    d.newFields.push({ id, name: `${nf.fieldType}_${d.newFields.length + 1}`, defaultValue: '', options: '选项 1\n选项 2', ...nf });
+    viewer.selectedId = id;
+    markDirty();
+    viewer.renderAnnotations();
+    openToolPanel('forms');
+    toast('已放置字段草稿，点「将新字段写入 PDF」落盘');
+  },
   onMeasure: (m) => {
     S.lastMeasure = m;
     if (S.panelTool === 'measure') openToolPanel('measure');
   },
   onSelect: (id) => {
-    const a = active?.annots.find((x) => x.id === id);
+    const d = active;
+    const isDraft = d?.newFields?.some((x) => x.id === id);
+    if (isDraft) { openToolPanel('forms'); return; }
+    const a = d?.annots.find((x) => x.id === id);
     if (a && a.type === 'textbox') {
-      if (S.panelTool !== 'textprops') openToolPanel('textprops');
-      else openToolPanel('textprops');
+      openToolPanel('textprops');
     } else if (a && (a.type === 'image' || a.type === 'sign')) {
       openToolPanel('objprops');
     } else if (S.panelTool === 'textprops' || S.panelTool === 'objprops') {
@@ -141,7 +168,9 @@ Object.defineProperty(globalThis, 'active', { get: getActive, configurable: true
 function labelOf(tool) {
   return ({
     highlight: '高亮', underline: '下划线', strikeout: '删除线', note: '便签', textbox: '文本框',
-    ink: '手绘', rect: '矩形', circle: '椭圆', arrow: '箭头', measure: '测距', stamp: '图章', sign: '签名', image: '图片', redact: '修订',
+    ink: '手绘', rect: '矩形', circle: '椭圆', line: '直线', arrow: '箭头', measure: '测距',
+    stamp: '图章', sign: '签名', image: '图片', redact: '修订', eraser: '橡皮擦',
+    checkmark: '对勾', cross: '叉号', circlemark: '圆圈', linemark: '横线', dotmark: '圆点',
   })[tool] || '注释';
 }
 
@@ -194,7 +223,7 @@ async function undo() {
   const cur = { bytes: d.bytes.slice(), annots: JSON.parse(JSON.stringify(d.annots)), redacts: JSON.parse(JSON.stringify(d.redacts)), fields: { ...d.fields } };
   const snap = d.past.pop();
   d.future.push(cur);
-  await applySnapshot(d, snap);
+  await applySnapshot(d, snap, '已撤销');
 }
 
 async function redo() {
@@ -203,10 +232,10 @@ async function redo() {
   const cur = { bytes: d.bytes.slice(), annots: JSON.parse(JSON.stringify(d.annots)), redacts: JSON.parse(JSON.stringify(d.redacts)), fields: { ...d.fields } };
   const snap = d.future.pop();
   d.past.push(cur);
-  await applySnapshot(d, snap);
+  await applySnapshot(d, snap, '已重做');
 }
 
-async function applySnapshot(d, snap) {
+async function applySnapshot(d, snap, msg = '已撤销') {
   d.bytes = snap.bytes;
   d.annots = snap.annots;
   d.redacts = snap.redacts;
@@ -215,16 +244,18 @@ async function applySnapshot(d, snap) {
   await reloadDoc(d, { keepBytes: true });
   updateUndoButtons();
   renderComments();
-  toast('已撤销');
+  toast(msg);
 }
 
 /* ────────────────────────────────────────────────────────────
    打开 / 关闭 / 保存
    ──────────────────────────────────────────────────────────── */
 
-/** 读取文件里已有的注释，只展示、不重绘（页面已经把它们画进位图了） */
-const ANNOT_TYPES = { Highlight: 'highlight', Underline: 'underline', StrikeOut: 'strikeout', Text: 'note', Square: 'rect', Ink: 'ink', Line: 'arrow' };
+/** 读取文件里已有的注释，保留 MiniPDF 自己写入的真实 /NM 以便重开后删除 */
+const ANNOT_TYPES = { Highlight: 'highlight', Underline: 'underline', StrikeOut: 'strikeout', Text: 'note', Square: 'rect', Circle: 'circle', Ink: 'ink', Line: 'arrow' };
 async function loadExistingAnnots(doc) {
+  let metaMap = {};
+  try { metaMap = await ops.readAnnotNames(doc.bytes); } catch { metaMap = {}; }
   const out = [];
   const max = Math.min(doc.numPages, 400);
   for (let i = 1; i <= max; i++) {
@@ -233,22 +264,35 @@ async function loadExistingAnnots(doc) {
       const page = await doc.pdf.getPage(i);
       list = await page.getAnnotations({ intent: 'display' });
     } catch { continue; }
+    const metas = (metaMap[i] || []).slice();
+    const used = new Set();
     for (const a of list) {
       const type = ANNOT_TYPES[a.subtype];
       if (!type) continue;
       const r = a.rect || [0, 0, 0, 0];
       const rect = [Math.min(r[0], r[2]), Math.min(r[1], r[3]), Math.max(r[0], r[2]), Math.max(r[1], r[3])];
+      let matched = null;
+      for (let m = 0; m < metas.length; m++) {
+        if (used.has(m)) continue;
+        const it = metas[m];
+        if (it.subtype !== a.subtype) continue;
+        if (it.rect && Math.abs(it.rect[0] - rect[0]) < 2 && Math.abs(it.rect[1] - rect[1]) < 2) {
+          matched = it; used.add(m); break;
+        }
+      }
+      const author = (matched && matched.t) || (a.titleObj && a.titleObj.str) || a.title || '原文件';
+      const isOwn = !!(matched && matched.nm && (matched.t === 'MiniPDF' || matched.t === '我'));
       out.push({
-        id: 'file-' + i + '-' + out.length,
+        id: isOwn ? matched.nm : 'file-' + i + '-' + out.length,
         page: i,
         type,
         rects: [rect],
         color: pdfColor(a.color),
         content: (a.contentsObj && a.contentsObj.str) || a.contents || '',
-        author: (a.titleObj && a.titleObj.str) || a.title || '原文件',
+        author,
         ts: Date.now(),
         inFile: true,
-        removable: false,
+        removable: isOwn,
       });
     }
   }
@@ -278,6 +322,7 @@ async function openFromBytes(bytes, { path = null, name = '未命名.pdf', activ
       annots: [],
       redacts: [],
       fields: {},
+      newFields: [],
       deleted: [],
       past: [],
       future: [],
@@ -328,8 +373,7 @@ async function activateDoc(id) {
   S.activeId = id;
   const d = active;
   if (!d) return;
-  $('#welcome').classList.add('hidden');
-  document.body.classList.remove('no-doc');
+  setViewMode('doc');
   viewer.setDoc(d);
   updateAnnotBar();
   $('#pageTotal').textContent = String(d.numPages);
@@ -360,7 +404,7 @@ async function closeDoc(id) {
     });
     if (ok === 'cancel' || ok == null) return;
     if (ok === 'save') {
-      const done = await saveDoc();
+      const done = await saveDoc({ doc: d });
       if (!done) return;
     }
   }
@@ -392,9 +436,7 @@ async function reloadDoc(d, { keepBytes = false } = {}) {
 }
 
 function showWelcome() {
-  $('#welcome').classList.remove('hidden');
-  document.body.classList.add('no-doc');
-  updateAnnotBar();
+  setViewMode('home');
   viewer.clear();
   $('#pages').replaceChildren();
   $('#stFile').textContent = '未打开文档';
@@ -405,8 +447,8 @@ function showWelcome() {
   renderTabs();
 }
 
-async function saveDoc({ as = false } = {}) {
-  const d = active;
+async function saveDoc({ as = false, doc = null } = {}) {
+  const d = doc || active;
   if (!d) return false;
   if (!window.PDFLib) {
     toast('PDF 写入库未载入', 'err');
@@ -415,7 +457,11 @@ async function saveDoc({ as = false } = {}) {
   try {
     const pending = d.annots.filter((a) => !a.inFile);
     const removed = d.deleted.slice();
-    const bytes = await ops.savePdf(d.bytes, pending, d.fields, { removed });
+    let bytes = await ops.savePdf(d.bytes, pending, d.fields, { removed });
+    if (d.newFields && d.newFields.length) {
+      bytes = await ops.addFormFields(bytes, d.newFields);
+      d.newFields = [];
+    }
     let path = d.path;
     if (!path || as) {
       const suggest = d.name.replace(/\.pdf$/i, '') + (as ? ' - 副本' : '') + '.pdf';
@@ -427,14 +473,16 @@ async function saveDoc({ as = false } = {}) {
     d.path = path;
     d.name = path.split(/[\\/]/).pop();
     d.bytes = new Uint8Array(bytes);
-    for (const a of d.annots) a.inFile = true;
+    // 已烘焙进内容流的位图对象不再保留为可编辑注释，标准 PDF 注释标记为 inFile 且可删
+    d.annots = d.annots.filter((a) => !ops.BAKED_TYPES.has(a.type));
+    for (const a of d.annots) { a.inFile = true; if (!a.removable && a.removable !== false) a.removable = true; }
     d.deleted = [];
     d.dirty = false;
     d.past = [];
     d.future = [];
     updateUndoButtons();
     await reloadDoc(d);
-    toast(`已保存 ${d.name}${pending.length ? `（${pending.length} 处注释已写入）` : ''}`, 'ok');
+    toast(`已保存 ${d.name}${pending.length ? `（${pending.length} 处改动已写入）` : ''}`, 'ok');
     return true;
   } catch (err) {
     const msg = /encrypted/i.test(String(err)) ? '文档有加密保护，MiniPDF 暂不支持写回加密文件' : (err.message || String(err));
@@ -495,17 +543,112 @@ async function renderRecent() {
   }
 }
 
+function setViewMode(mode, canvasMode = null) {
+  S.viewMode = mode;
+  S.canvasMode = mode === 'canvas' ? canvasMode : null;
+  document.body.classList.toggle('no-doc', !active);
+  document.body.classList.toggle('view-home', mode === 'home');
+  document.body.classList.toggle('view-tools', mode === 'tools');
+  document.body.classList.toggle('view-canvas', mode === 'canvas');
+  $('#tabHome')?.classList.toggle('active', mode === 'home');
+  $('#tabTools')?.classList.toggle('active', mode === 'tools');
+  $('#welcome')?.classList.toggle('hidden', mode !== 'home');
+  $('#toolsCenter')?.classList.toggle('hidden', mode !== 'tools');
+  $('#appCanvas')?.classList.toggle('hidden', mode !== 'canvas');
+  if (mode === 'home') renderRecent();
+  if (mode === 'tools') renderToolsCenter({ onOpenTool: openFeature, toast });
+  if (mode === 'doc') {
+    updateAnnotBar();
+    renderTabs();
+    renderSidebar();
+  }
+  refreshSubbar();
+}
+
+function openFeature(key, { needsDoc = false } = {}) {
+  if (key === 'combine' || key === 'compare' || key === 'create') {
+    openCanvasView(key);
+    return;
+  }
+  if (needsDoc && !active) {
+    openDialog().then(() => { if (active) openFeature(key, { needsDoc: false }); });
+    return;
+  }
+  if (key === 'organize') {
+    S.organize = true;
+    openCanvasView('organize');
+    return;
+  }
+  if (active) setViewMode('doc');
+  openToolPanel(key);
+}
+
+function openCanvasView(kind) {
+  setViewMode('canvas', kind);
+  const onClose = () => {
+    S.organize = false;
+    setViewMode(active ? 'doc' : 'tools');
+    if (active) refreshSubbar();
+  };
+  if (kind === 'organize') {
+    S.panelTool = 'organize';
+    renderOrganizeCanvas({
+      S, getActive, viewer,
+      onMovePage: doMovePage,
+      onRotateOne: async (i, deg) => { pushSnapshot(); active.bytes = await ops.rotatePages(active.bytes, [i], deg); active.dirty = true; await reloadDoc(active); openCanvasView('organize'); },
+      onDeleteOne: async (i) => { S.selectedPages = new Set([i]); await deleteSelected(); openCanvasView('organize'); },
+      onSelectPage: (i, e) => togglePageSelect(i, e, true),
+      openToolPanel: () => openCanvasView('organize'),
+    });
+    refreshSubbar();
+  } else if (kind === 'compare') {
+    renderCompareCanvas({ P, S, getActive, onClose, toast });
+  } else if (kind === 'combine') {
+    renderCombineCanvas({ P, S, openFromBytes, onClose, toast });
+  } else if (kind === 'create') {
+    renderCreatePdfCanvas({ S, openFromBytes, onClose, toast });
+  }
+}
+
+function refreshSubbar() {
+  const key = S.viewMode === 'canvas' && S.canvasMode === 'organize' ? 'organize' : (S.viewMode === 'doc' ? S.panelTool : null);
+  renderSubbar(key, {
+    S, viewer, setTool, openToolPanel, toast,
+    closeSubbar: () => { S.panelTool = null; S.organize = false; setTool('select'); if (S.viewMode === 'canvas') setViewMode(active ? 'doc' : 'tools'); renderToolsGrid(); refreshSubbar(); },
+    actions: {
+      addImage: async () => { const im = await pickImage(); if (im) { S.pendingImage = im; setTool('image'); toast('在页面上点一下放置图片'); } },
+      addSign: async () => { const s = await pickSignature(); if (s) { setTool('sign'); toast('在页面上点一下放置签名'); } },
+      cropPages: cropPagesPrompt,
+      rotateSelected,
+      deleteSelected,
+      extractSelected,
+      insertPdf,
+      insertBlank: insertBlankCurrent,
+      replacePage: replaceCurrentPage,
+      applyRedaction,
+      sanitizeDoc: sanitizeDocPrompt,
+      selectRange: selectPageRange,
+      clearForm: clearFormValues,
+      commitNewFields,
+    },
+  });
+}
+
 function renderHomeTools() {
   const box = $('#homeTools');
   const tools = [
-    ['organize', 'pages', '组织页面', '旋转 / 删除 / 提取'],
-    ['annotate', 'highlight', '注释', '高亮与批注'],
-    ['fill', 'form', '填写和签名', '表单与签名'],
-    ['merge', 'merge', '合并文件', '多份合成一份'],
+    ['create', 'filePlus', '创建 PDF', '空白 / 图片 / 文本', false],
+    ['combine', 'merge', '合并文件', '多份合成一份', false],
+    ['compare', 'compare', '比较文件', '双栏文本与像素对比', false],
+    ['organize', 'pages', '组织页面', '旋转 / 排序 / 裁剪', true],
+    ['annotate', 'highlight', '注释', '高亮 / 图形 / 图章', true],
+    ['fill', 'signature', '填写和签名', '快捷标记 / 签名', true],
+    ['forms', 'form', '准备表单', '添加 AcroForm 字段', true],
+    ['watermark', 'watermark', '水印与贝茨', '水印 / 页眉 / 背景', true],
   ];
   box.replaceChildren();
-  for (const [key, ic, name, desc] of tools) {
-    box.append(h('button', { class: 'tip-card', onclick: () => openToolPanel(key) },
+  for (const [key, ic, name, desc, needsDoc] of tools) {
+    box.append(h('button', { class: 'tip-card', onclick: () => openFeature(key, { needsDoc }) },
       h('span', { html: icon(ic, 20) }),
       h('b', { text: name }),
       h('span', { class: 'muted', text: desc })));
@@ -534,15 +677,30 @@ function renderSidebar() {
   else if (S.sidePanel === 'props') renderProps();
 }
 
+let _thumbObs = null;
 function renderThumbs() {
   const d = active;
   const body = $('#sideBody');
   body.replaceChildren();
+  if (_thumbObs) { _thumbObs.disconnect(); _thumbObs = null; }
   if (!d) return;
   if (S.organize) {
     body.append(h('div', { class: 'search-sum', text: `已选 ${S.selectedPages.size} 页 · 可拖拽调整顺序` }));
   }
   const list = h('div', { class: 'thumb-list' });
+  _thumbObs = new IntersectionObserver((entries) => {
+    for (const en of entries) {
+      if (!en.isIntersecting) continue;
+      const item = en.target;
+      if (item.dataset.rendered) continue;
+      item.dataset.rendered = '1';
+      const cv = item.querySelector('canvas');
+      const pageNum = Number(item.dataset.idx) + 1;
+      viewer.renderThumb(pageNum, cv, 116);
+      _thumbObs.unobserve(item);
+    }
+  }, { root: body, rootMargin: '220px 0px' });
+
   d.pages.forEach((p, i) => {
     const cw = 116;
     const ch = Math.max(24, Math.round((p.h / p.w) * cw));
@@ -555,11 +713,11 @@ function renderThumbs() {
       draggable: 'true',
       onclick: (e) => {
         if (S.organize || e.ctrlKey || e.metaKey || e.shiftKey) {
-          togglePageSelect(i);
+          togglePageSelect(i, e);
         } else viewer.goToPage(i + 1);
       },
     },
-      S.organize ? h('input', { type: 'checkbox', checked: S.selectedPages.has(i), onclick: (e) => { e.stopPropagation(); togglePageSelect(i); } }) : null,
+      S.organize ? h('input', { type: 'checkbox', checked: S.selectedPages.has(i), onclick: (e) => { e.stopPropagation(); togglePageSelect(i, e); } }) : null,
       holder,
       h('div', { class: 'tn', text: String(i + 1) }),
     );
@@ -578,15 +736,23 @@ function renderThumbs() {
       await doMovePage(from, i);
     });
     list.append(item);
-    setTimeout(() => viewer.renderThumb(i + 1, canvas, cw), 30 + i * 12);
+    _thumbObs.observe(item);
   });
   body.append(list);
 }
 
-function togglePageSelect(i) {
-  if (S.selectedPages.has(i)) S.selectedPages.delete(i);
-  else S.selectedPages.add(i);
-  if (S.organize) renderThumbs();
+function togglePageSelect(i, e = null, inCanvas = false) {
+  if (e && e.shiftKey && S.lastSelectedPage >= 0) {
+    const a = Math.min(S.lastSelectedPage, i);
+    const b = Math.max(S.lastSelectedPage, i);
+    for (let k = a; k <= b; k++) S.selectedPages.add(k);
+  } else {
+    if (S.selectedPages.has(i)) S.selectedPages.delete(i);
+    else S.selectedPages.add(i);
+  }
+  S.lastSelectedPage = i;
+  if (inCanvas && S.viewMode === 'canvas' && S.canvasMode === 'organize') openCanvasView('organize');
+  else if (S.organize) renderThumbs();
   else viewer.goToPage(i + 1);
 }
 
@@ -629,32 +795,93 @@ function renderComments() {
   if (S.sidePanel !== 'comments') return;
   const body = $('#sideBody');
   body.replaceChildren();
-  const list = d.annots.slice().sort((a, b) => a.page - b.page || a.ts - b.ts);
+
+  const bar = h('div', { class: 'cmt-bar' });
+  const qInp = h('input', { type: 'search', placeholder: '筛选注释内容…', value: S.commentQuery || '' });
+  qInp.addEventListener('input', () => { S.commentQuery = qInp.value; renderCommentsList(wrap, d); });
+  const filterSel = h('select', {},
+    ...[['all', '全部类型'], ['highlight', '高亮'], ['note', '便签'], ['textbox', '文本'], ['shape', '图形/线条'], ['stamp', '图章'], ['measure', '测距']]
+      .map(([v, l]) => h('option', { value: v, text: l, selected: S.commentFilter === v })),
+  );
+  filterSel.addEventListener('change', () => { S.commentFilter = filterSel.value; renderCommentsList(wrap, d); });
+  const sortSel = h('select', {},
+    ...[['page', '按页码'], ['ts', '按时间'], ['type', '按类型']]
+      .map(([v, l]) => h('option', { value: v, text: l, selected: S.commentSort === v })),
+  );
+  sortSel.addEventListener('change', () => { S.commentSort = sortSel.value; renderCommentsList(wrap, d); });
+  const expBtn = h('button', { class: 'btn small', text: '导出摘要', onclick: exportCommentSummary });
+  bar.append(qInp, h('div', { class: 'row' }, filterSel, sortSel), expBtn);
+
+  const wrap = h('div', {});
+  body.append(bar, wrap);
+  renderCommentsList(wrap, d);
+}
+
+function renderCommentsList(host, d) {
+  host.replaceChildren();
+  const q = (S.commentQuery || '').trim().toLowerCase();
+  const f = S.commentFilter || 'all';
+  const shapes = new Set(['rect', 'circle', 'arrow', 'line', 'ink']);
+  let list = d.annots.filter((a) => {
+    if (f !== 'all') {
+      if (f === 'shape') { if (!shapes.has(a.type)) return false; }
+      else if (a.type !== f) return false;
+    }
+    if (q && !(String(a.content || '').toLowerCase().includes(q) || labelOf(a.type).includes(q))) return false;
+    return true;
+  });
+  if (S.commentSort === 'ts') list.sort((a, b) => (b.ts || 0) - (a.ts || 0));
+  else if (S.commentSort === 'type') list.sort((a, b) => a.type.localeCompare(b.type) || a.page - b.page);
+  else list.sort((a, b) => a.page - b.page || (a.ts || 0) - (b.ts || 0));
+
   if (!list.length) {
-    body.append(h('div', { class: 'empty', html: icon('comment', 26) + '<div>还没有注释</div><div class="muted">选择文本后点高亮，或用工具面板添加便签</div>' }));
+    host.append(h('div', { class: 'empty', html: icon('comment', 26) + '<div>没有匹配的注释</div>' }));
     return;
   }
-  const wrap = h('div', { class: 'cmt-list' });
+  const listEl = h('div', { class: 'cmt-list' });
   for (const a of list) {
-    wrap.append(h('button', {
-      class: 'cmt-item',
-      onclick: () => {
+    listEl.append(h('button', {
+      class: 'cmt-item' + (viewer.selectedId === a.id ? ' active' : ''),
+      onclick: async () => {
         viewer.selectedId = a.id;
         viewer.renderAnnotations();
-        const r = a.rects[0];
-        viewer.scrollToRect(a.page, r);
+        viewer.scrollToRect(a.page, a.rects[0]);
+        if (!a.inFile && ['note', 'highlight', 'underline', 'strikeout', 'rect', 'circle'].includes(a.type)) {
+          const val = await modal({
+            title: `编辑${labelOf(a.type)}内容`,
+            iconName: 'comment',
+            body: h('div', { class: 'field' }, h('textarea', { id: 'cmtEditText' })),
+            actions: [{ label: '取消', value: null }, { label: '保存内容', value: 'ok', primary: true }],
+            onMount: (m) => { const ta = m.querySelector('#cmtEditText'); ta.value = a.content || ''; setTimeout(() => ta.focus(), 30); },
+            collect: (m) => m.querySelector('#cmtEditText').value,
+          });
+          if (val != null) { a.content = val; markDirty(); renderCommentsList(host, d); viewer.renderAnnotations(); }
+        }
       },
       ondblclick: () => deleteAnnot(a.id),
     },
-      h('span', { class: 'cmt-swatch', style: { background: a.color } }),
+      h('span', { class: 'cmt-swatch', style: { background: a.color || '#ffe14d' } }),
       h('span', { class: 'cmt-body' },
-        h('b', { text: `${labelOf(a.type)} · 第 ${a.page} 页${a.inFile ? ' · 文件内' : ''}` }),
+        h('b', { text: `${labelOf(a.type)} · 第 ${a.page} 页${a.inFile ? (a.removable ? ' · 自写已存' : ' · 文件内') : ''}` }),
         h('span', { text: a.content ? truncate(a.content, 42) : a.type === 'sign' ? '签名' : a.type === 'image' ? '图片' : '（无文字）' }),
         h('em', { text: `${a.author || '我'} · ${fmtDate(a.ts)}` })),
     ));
   }
-  body.append(wrap);
-  body.append(h('div', { class: 'search-sum', text: `共 ${list.length} 条 · 双击可删除` }));
+  host.append(listEl, h('div', { class: 'search-sum', text: `共 ${list.length} 条 · 单击定位/编辑，双击删除` }));
+}
+
+async function exportCommentSummary() {
+  const d = active;
+  if (!d || !d.annots.length) return toast('当前文档没有可导出的注释', 'err');
+  const lines = [`# ${d.name} 注释摘要（共 ${d.annots.length} 条）`, ''];
+  d.annots.slice().sort((a, b) => a.page - b.page).forEach((a, i) => {
+    lines.push(`${i + 1}. [第 ${a.page} 页] ${labelOf(a.type)} (${a.author || '我'})：${a.content || '（无文字）'}`);
+  });
+  const path = await P.saveFileDialog({ title: '导出注释摘要', defaultName: d.name.replace(/\.pdf$/i, '') + '_注释摘要.txt', filters: [{ name: '文本文件', extensions: ['txt'] }] });
+  if (!path) return;
+  const r = await P.writeFile(path, new TextEncoder().encode(lines.join('\n')), { addRecent: false });
+  if (r.ok) toast('注释摘要已导出', 'ok');
+  else toast('导出失败：' + r.error, 'err');
 }
 
 function renderAttach() {
@@ -951,24 +1178,32 @@ function setTool(tool) {
   $$('#annotBar button[data-tool]').forEach((b) => b.classList.toggle('active', b.dataset.tool === tool));
   updateAnnotBar();
   openToolPanel(S.panelTool);
+  refreshSubbar();
 }
 
-/** 改字号：只作用在选中的文本框上，顺手重算高度 */
+/** 改字号：同步默认样式并作用在选中的文本框上，重算高度并重绘 */
 function applyFontSize() {
+  if (S.textStyle) S.textStyle.fontSize = S.fontSize;
   const d = active;
   if (!d) return;
   const a = d.annots.find((x) => x.id === viewer.selectedId && x.type === 'textbox');
   if (!a) return;
   a.fontSize = S.fontSize;
   markDirty();
-  viewer.renderAnnotations();
-  setTimeout(() => viewer.syncTextboxHeights(), 40);
+  viewer.syncTextboxHeights();
+  viewer.repaintTextBoxes();
 }
 
 function updateAnnotBar() {  const bar = $('#annotBar');
-  const show = !!active && (S.barPinned || S.tool !== 'select');
+  const show = !!active && S.viewMode === 'doc' && (S.barPinned || S.tool !== 'select');
   bar.classList.toggle('hidden', !show);
 }
+
+const ANNOT_ICON_MAP = {
+  highlight: 'highlight', underline: 'underline', strikeout: 'strike', note: 'note',
+  textbox: 'text', ink: 'pen', eraser: 'eraser', rect: 'square', circle: 'circle',
+  line: 'minus', arrow: 'arrow', stamp: 'stamp', sign: 'signature',
+};
 
 function renderAnnotBar() {
   const bar = $('#annotBar');
@@ -979,8 +1214,10 @@ function renderAnnotBar() {
     ['annotate', 'note', '便签'],
     ['annotate', 'textbox', '文本框'],
     ['annotate', 'ink', '手绘'],
+    ['annotate', 'eraser', '橡皮擦'],
     ['annotate', 'rect', '矩形'],
     ['annotate', 'circle', '椭圆'],
+    ['annotate', 'line', '直线'],
     ['annotate', 'arrow', '箭头'],
     ['stamp', 'stamp', '图章'],
     ['annotate', 'sign', '签名'],
@@ -988,7 +1225,7 @@ function renderAnnotBar() {
   bar.replaceChildren();
   bar.append(h('span', { class: 'bar-label', text: '注释' }));
   for (const [, t, name] of tools) {
-    bar.append(h('button', { dataset: { tool: t }, title: name, html: icon(t === 'textbox' ? 'text' : t, 17), onclick: () => handleToolButton(t) }));
+    bar.append(h('button', { dataset: { tool: t }, title: name, html: icon(ANNOT_ICON_MAP[t] || 'info', 17), onclick: () => handleToolButton(t) }));
   }
   bar.append(h('span', { class: 'bar-sep' }));
   bar.append(h('button', { dataset: { tool: 'select' }, title: '选择', html: icon('cursor', 17), onclick: () => setTool('select') }));
@@ -1010,22 +1247,25 @@ async function handleToolButton(tool) {
 }
 
 const TOOL_LIST = [
-  ['organize', 'pages', '组织页面', '旋转、删除、移动、提取'],
-  ['merge', 'merge', '合并文件', '多份 PDF 合成一份'],
-  ['annotate', 'highlight', '注释', '高亮、便签、手绘、图形'],
-  ['fill', 'form', '填写和签名', '表单填写与手写签名'],
+  ['create', 'filePlus', '创建 PDF', '空白 / 图片 / 纯文本'],
+  ['combine', 'merge', '合并文件', '全画布编排多份 PDF'],
+  ['compare', 'compare', '比较文件', '并排文本与像素差异'],
+  ['organize', 'pages', '组织页面', '旋转、排序、插入、裁剪'],
+  ['annotate', 'highlight', '注释', '高亮、图形、图章、橡皮'],
+  ['fill', 'signature', '填写和签名', '快捷标记 / 表单 / 签名'],
+  ['forms', 'form', '准备表单', '添加 AcroForm 字段'],
   ['edit', 'text', '编辑', '添加文字、图片与签名'],
   ['textprops', 'bold', '文字格式', '字体、字号、颜色、对齐'],
   ['objprops', 'image', '图片格式', '翻转、旋转、裁剪、替换'],
+  ['stamp', 'stamp', '图章', '已批准 / 机密 / 自定义'],
+  ['watermark', 'watermark', '水印 / 页眉 / 背景 / 贝茨', '文字水印、页码与背景'],
+  ['measure', 'ruler', '测量', '拖拽测距（mm/cm/in/pt）'],
   ['export', 'download', '导出', '图片或纯文本'],
   ['compress', 'compress', '优化 PDF', '重采样降低体积'],
-  ['redact', 'redact', '修订', '真正抹掉内容（栅格化）'],
+  ['redact', 'redact', '修订与清理', '真修订与元数据清理'],
   ['insert', 'extract', '插入 / 提取', '从别的 PDF 拼页'],
   ['split', 'split', '拆分', '按固定页数拆成多份'],
   ['props', 'info', '文档属性', '元数据与页尺寸'],
-  ['stamp', 'stamp', '图章', '已批准 / 机密 / 草稿 / 自定义'],
-  ['watermark', 'watermark', '水印 / 页眉页脚', '文字水印与自动页码'],
-  ['measure', 'ruler', '测量', '拖拽测距（mm/cm/in/pt）'],
   ['protect', 'lock', '保护', '加密（未实现）'],
 ];
 
@@ -1055,6 +1295,7 @@ function openToolPanel(key) {
     $('#toolsPanel').classList.remove('collapsed');
   }
   S.panelTool = key;
+  refreshSubbar();
   const grid = $('#toolsGrid');
   grid.replaceChildren();
   if (!key) {
@@ -1079,6 +1320,11 @@ function openToolPanel(key) {
     panels().buildMeasurePanel(body);
   } else if (key === 'stamp') {
     panels().buildStampPanel(body);
+  } else if (key === 'create' || key === 'combine' || key === 'compare') {
+    openCanvasView(key);
+    return;
+  } else if (key === 'forms') {
+    panels().buildFormsPanel(body, { onCommitNewFields: commitNewFields, onClearForm: clearFormValues, onExportFormJson: exportFormJson, onImportFormJson: importFormJson });
   } else if (key === 'watermark') {
     panels().buildWatermarkPanel(body);
   } else if (key === 'annotate') {
@@ -1157,6 +1403,8 @@ function openToolPanel(key) {
       h('button', { class: 'btn small', text: '清除全部', onclick: () => { if (!d) return; d.redacts = []; viewer.renderAnnotations(); openToolPanel('redact'); } }),
     ));
     body.append(h('button', { class: 'btn danger', text: '应用修订并另存为…', onclick: applyRedaction }));
+    body.append(h('div', { class: 'hr' }));
+    body.append(h('button', { class: 'btn small', text: '清理文档元数据 / 注释…', onclick: sanitizeDocPrompt }));
     body.append(h('p', { class: 'muted', text: '注意：栅格化不可逆，建议先另存副本。' }));
   } else if (key === 'merge') {
     body.append(h('p', { text: '选择多份 PDF，按选择顺序追加到当前文档末尾，然后另存为新文件。' }));
@@ -1372,6 +1620,114 @@ async function cropPagesPrompt() {
   } catch (e) { toast('裁剪失败：' + e.message, 'err'); }
 }
 
+function selectPageRange(kind) {
+  const d = active;
+  if (!d) return;
+  S.selectedPages.clear();
+  d.pages.forEach((p, i) => {
+    if (kind === 'all') S.selectedPages.add(i);
+    else if (kind === 'even' && (i + 1) % 2 === 0) S.selectedPages.add(i);
+    else if (kind === 'odd' && (i + 1) % 2 === 1) S.selectedPages.add(i);
+    else if (kind === 'land' && p.w > p.h) S.selectedPages.add(i);
+    else if (kind === 'port' && p.h >= p.w) S.selectedPages.add(i);
+  });
+  S.organize = true;
+  if (S.viewMode === 'canvas' && S.canvasMode === 'organize') openCanvasView('organize');
+  else renderThumbs();
+}
+
+async function insertBlankCurrent() {
+  const d = active;
+  if (!d) return;
+  try {
+    pushSnapshot();
+    const at = viewer.currentIndex() + 1;
+    d.bytes = await ops.insertBlankPage(d.bytes, at);
+    d.dirty = true;
+    remapAnnots(d, (p) => (p > at ? p + 1 : p));
+    await reloadDoc(d);
+    if (S.viewMode === 'canvas' && S.canvasMode === 'organize') openCanvasView('organize');
+    toast('已插入空白页', 'ok');
+  } catch (e) { toast('插入失败：' + e.message, 'err'); }
+}
+
+async function sanitizeDocPrompt() {
+  const d = active;
+  if (!d) return;
+  const clearMeta = h('input', { type: 'checkbox', checked: true });
+  const clearAnnots = h('input', { type: 'checkbox' });
+  const body = h('div', {},
+    h('label', { class: 'chk' }, clearMeta, h('span', { text: '清空文档元数据（标题 / 作者 / 主题 / 关键词 / 创建工具 / XMP）' })),
+    h('label', { class: 'chk', style: { marginTop: '8px' } }, clearAnnots, h('span', { text: '移除全部 PDF 注释（/Annots）' })),
+  );
+  const res = await modal({
+    title: '清理文档', iconName: 'broom', body,
+    actions: [{ label: '取消', value: null }, { label: '清理并另存为…', value: 'ok', primary: true }],
+    collect: () => ({ clearMeta: clearMeta.checked, clearAnnots: clearAnnots.checked }),
+  });
+  if (!res) return;
+  try {
+    const bytes = await ops.sanitizePdf(d.bytes, res);
+    const path = await P.savePdfDialog(d.name.replace(/\.pdf$/i, '') + ' - 已清理.pdf');
+    if (!path) return;
+    await P.writeFile(path, bytes);
+    toast('文档已清理并另存', 'ok');
+    await openPath(path);
+  } catch (e) { toast('清理失败：' + e.message, 'err'); }
+}
+
+async function commitNewFields() {
+  const d = active;
+  if (!d || !d.newFields || !d.newFields.length) return toast('没有待写入的新字段草稿', 'err');
+  try {
+    pushSnapshot();
+    const count = d.newFields.length;
+    d.bytes = await ops.addFormFields(d.bytes, d.newFields);
+    d.newFields = [];
+    d.dirty = true;
+    await reloadDoc(d);
+    toast(`已将 ${count} 个表单字段写入 PDF`, 'ok');
+  } catch (e) { toast('写入字段失败：' + e.message, 'err'); }
+}
+
+function clearFormValues() {
+  const d = active;
+  if (!d) return;
+  for (const k of Object.keys(d.fields)) d.fields[k] = '';
+  markDirty();
+  viewer.renderVisible();
+  toast('已清空表单值');
+}
+
+async function exportFormJson() {
+  const d = active;
+  if (!d) return;
+  const path = await P.saveFileDialog({ title: '导出表单数据 JSON', defaultName: d.name.replace(/\.pdf$/i, '') + '_form.json', filters: [{ name: 'JSON', extensions: ['json'] }] });
+  if (!path) return;
+  await P.writeFile(path, new TextEncoder().encode(JSON.stringify(d.fields || {}, null, 2)), { addRecent: false });
+  toast('表单数据已导出', 'ok');
+}
+
+async function importFormJson() {
+  const d = active;
+  if (!d) return;
+  const inp = h('input', { type: 'file', accept: 'application/json,.json', style: { display: 'none' } });
+  inp.addEventListener('change', async () => {
+    const f = inp.files?.[0]; inp.remove();
+    if (!f) return;
+    try {
+      const data = JSON.parse(await f.text());
+      Object.assign(d.fields, data);
+      markDirty();
+      viewer.renderVisible();
+      toast('已导入表单数据', 'ok');
+    } catch (e) { toast('导入失败：' + e.message, 'err'); }
+  });
+  inp.addEventListener('cancel', () => inp.remove());
+  document.body.append(inp);
+  inp.click();
+}
+
 async function extractSelected() {
   const d = active;
   if (!d) return;
@@ -1558,7 +1914,7 @@ function modal({ title, iconName = 'info', body, actions = [], wide = false, onM
     if (actions.length) {
       const foot = h('div', { class: 'modal-foot' });
       for (const a of actions) {
-        foot.append(h('button', { class: 'btn' + (a.primary ? ' primary' : '') + (a.danger ? ' danger' : ''), text: a.label, onclick: () => close(collect ? collect(box) : a.value) }));
+        foot.append(h('button', { class: 'btn' + (a.primary ? ' primary' : '') + (a.danger ? ' danger' : ''), text: a.label, onclick: () => close(a.value != null && collect ? collect(box) : a.value) }));
       }
       box.append(foot);
     }
@@ -1589,6 +1945,7 @@ async function pickImage() {
       if (!f) return resolve(null);
       resolve(await blobToDataURL(f));
     });
+    input.addEventListener('cancel', () => { input.remove(); resolve(null); });
     document.body.append(input);
     input.click();
   });
@@ -1685,29 +2042,47 @@ function signatureModal() {
    菜单（由 menus.mjs 提供）
    ──────────────────────────────────────────────────────────── */
 const ACTIONS = {
+  viewHome: () => setViewMode('home'),
+  viewTools: () => setViewMode('tools'),
   open: openDialog,
   save: () => saveDoc(),
   saveAs: () => saveDoc({ as: true }),
   exportImages, exportText, print: printDoc,
-  props: () => { S.sidePanel = 'props'; S.sideOpen = true; $('#sidebar').classList.remove('collapsed'); renderSidebar(); },
+  props: () => { if (active) setViewMode('doc'); S.sidePanel = 'props'; S.sideOpen = true; $('#sidebar').classList.remove('collapsed'); renderSidebar(); },
   closeTab: () => active && closeDoc(active.id),
   quit: () => P.win.close(),
   undo, redo,
-  search: () => { S.sidePanel = 'search'; S.sideOpen = true; $('#sidebar').classList.remove('collapsed'); renderSidebar(); },
-  selectAllPages: () => { S.organize = true; active && active.pages.forEach((_, i) => S.selectedPages.add(i)); S.sidePanel = 'thumbs'; renderSidebar(); openToolPanel('organize'); },
+  search: () => { if (active) setViewMode('doc'); S.sidePanel = 'search'; S.sideOpen = true; $('#sidebar').classList.remove('collapsed'); renderSidebar(); },
+  selectAllPages: () => selectPageRange('all'),
   fitWidth: () => viewer.applyScale('fit-width', 0, { keepAnchor: true }),
   fitPage: () => viewer.applyScale('fit-page', 0, { keepAnchor: true }),
+  'fit-width': () => viewer.applyScale('fit-width', 0, { keepAnchor: true }),
+  'fit-page': () => viewer.applyScale('fit-page', 0, { keepAnchor: true }),
   actualSize: () => viewer.applyScale('custom', 1, { keepAnchor: true }),
   zoomIn: () => viewer.zoomBy(1.2),
   zoomOut: () => viewer.zoomBy(1 / 1.2),
+  'zoom-in': () => viewer.zoomBy(1.2),
+  'zoom-out': () => viewer.zoomBy(1 / 1.2),
+  layoutSingle: () => setLayoutMode('single'),
+  layoutCont: () => setLayoutMode('continuous'),
+  layoutSpread: () => setLayoutMode('spread'),
+  readMode: () => { document.body.classList.toggle('read-mode'); viewer.applyScale(viewer.scaleMode, viewer.fitValue, { keepAnchor: true }); },
   rotateView: () => viewer.rotate(90),
+  rotateViewCCW: () => viewer.rotate(-90),
   present: togglePresent,
   theme: toggleTheme,
   toggleTools: toggleTools,
+  'toggle-tools': toggleTools,
   rotatePage: () => rotateSelected(90, true),
   deletePage: () => deleteSelected(true),
   extractPages: extractSelected,
   insertPdf,
+  insertBlank: insertBlankCurrent,
+  toolCreate: () => openCanvasView('create'),
+  toolCombine: () => openCanvasView('combine'),
+  toolCompare: () => openCanvasView('compare'),
+  toolEdit: () => openToolPanel('edit'),
+  toolForms: () => openToolPanel('forms'),
   toolCompress: () => openToolPanel('compress'),
   toolRedact: () => openToolPanel('redact'),
   toolHighlight: () => setTool('highlight'),
@@ -1715,12 +2090,16 @@ const ACTIONS = {
   toolStrike: () => setTool('strikeout'),
   toolNote: () => handleToolButton('note'),
   toolText: () => handleToolButton('textbox'),
+  toolRect: () => setTool('rect'),
   toolCircle: () => setTool('circle'),
+  toolLine: () => setTool('line'),
+  toolArrow: () => setTool('arrow'),
+  toolEraser: () => setTool('eraser'),
   toolStamp: () => { openToolPanel('stamp'); setTool('stamp'); },
   toolInk: () => setTool('ink'),
   toolSign: () => handleToolButton('sign'),
   allTools: () => openToolPanel(null),
-  toolMerge: () => openToolPanel('merge'),
+  toolMerge: () => openCanvasView('combine'),
   toolFill: () => openToolPanel('fill'),
   toolMeasure: () => { openToolPanel('measure'); setTool('measure'); },
   toolWatermark: () => openToolPanel('watermark'),
@@ -1750,7 +2129,7 @@ const ACTIONS = {
   zoom400: () => viewer.applyScale('custom', 4, { keepAnchor: true }),
   annotbar: () => { S.barPinned = !S.barPinned; updateAnnotBar(); },
   refreshPanel: () => renderSidebar(),
-  organizePanel: () => { S.organize = true; S.sidePanel = 'thumbs'; S.sideOpen = true; $('#sidebar').classList.remove('collapsed'); renderSidebar(); openToolPanel('organize'); },
+  organizePanel: () => { if (!active) return toast('请先打开一份 PDF', 'err'); S.organize = true; openCanvasView('organize'); },
   hideSide: () => { S.sideOpen = false; $('#sidebar').classList.add('collapsed'); },
   shortcuts: showShortcuts,
   about: showAbout,
@@ -1768,6 +2147,11 @@ function applyTheme() {
   if (b) b.innerHTML = icon(S.theme === 'dark' ? 'sun' : 'moon', 18);
 }
 function toggleTheme() { S.theme = S.theme === 'dark' ? 'light' : 'dark'; applyTheme(); }
+
+function setLayoutMode(mode) {
+  viewer.setLayoutMode(mode);
+  $$('#layoutModes .tb-icon').forEach((b) => b.classList.toggle('active', b.dataset.layout === mode));
+}
 
 function toggleTools() {
   S.toolsOpen = !S.toolsOpen;
@@ -1795,8 +2179,9 @@ async function showShortcuts() {
     ['撤销 / 重做', 'Ctrl+Z / Ctrl+Y'],
     ['缩放', 'Ctrl+= / Ctrl+- / Ctrl+0'],
     ['适合宽度 / 适合页面', 'Ctrl+2 / Ctrl+1'],
-    ['旋转视图', 'Ctrl+]'],
-    ['全屏演示', 'F11'],
+    ['顺时针 / 逆时针旋转视图', 'Ctrl+] / Ctrl+Shift+['],
+    ['阅读模式 / 全屏演示', 'Ctrl+H / F11'],
+    ['首页 / 末页', 'Home / End'],
     ['抓手 / 选择', 'H / V'],
     ['删除选中注释', 'Delete'],
   ];
@@ -1840,17 +2225,26 @@ function bindUI() {
     const act = e.target.closest('[data-act]');
     if (act && ACTIONS[act.dataset.act]) ACTIONS[act.dataset.act]();
   });
-  $$('[data-win]').forEach((b) => b.addEventListener('click', () => {
+  $$('[data-win]').forEach((b) => b.addEventListener('click', async () => {
     const a = b.dataset.win;
     if (a === 'minimize') P.win.minimize();
-    else if (a === 'maximize') P.win.maximize();
-    else if (a === 'close') P.win.close();
+    else if (a === 'maximize') {
+      await P.win.maximize();
+      const max = await P.win.isMaximized();
+      b.innerHTML = max
+        ? '<svg viewBox="0 0 12 12" width="12" height="12"><rect x="2" y="3.5" width="6.5" height="6.5" fill="none" stroke="currentColor" stroke-width="1.2"/><path d="M4 3.5V2h6v6H8.5" fill="none" stroke="currentColor" stroke-width="1.2"/></svg>'
+        : '<svg viewBox="0 0 12 12" width="12" height="12"><rect x="2.2" y="2.2" width="7.6" height="7.6" fill="none" stroke="currentColor" stroke-width="1.2"/></svg>';
+      b.title = max ? '还原' : '最大化';
+    } else if (a === 'close') P.win.close();
   }));
   $('#titlebar').addEventListener('dblclick', (e) => {
     if (e.target.closest('button, .doc-tab')) return;
     P.win.maximize();
   });
+  $('#tabHome').addEventListener('click', () => setViewMode('home'));
+  $('#tabTools').addEventListener('click', () => setViewMode('tools'));
   $('#tabNew').addEventListener('click', openDialog);
+  $$('#layoutModes .tb-icon').forEach((b) => b.addEventListener('click', () => setLayoutMode(b.dataset.layout)));
 
   $$('#rail .rail-btn').forEach((b) => b.addEventListener('click', () => {
     const panel = b.dataset.panel;
@@ -1960,12 +2354,16 @@ function bindUI() {
     else if (mod && k === '0') { e.preventDefault(); viewer.applyScale('custom', 1, { keepAnchor: true }); }
     else if (mod && k === '1') { e.preventDefault(); viewer.applyScale('fit-page', 0, { keepAnchor: true }); }
     else if (mod && k === '2') { e.preventDefault(); viewer.applyScale('fit-width', 0, { keepAnchor: true }); }
-    else if (mod && k === ']') { e.preventDefault(); viewer.rotate(90); }
+    else if (mod && k === ']' && !e.shiftKey) { e.preventDefault(); viewer.rotate(90); }
+    else if (mod && (k === '[' || k === '{') && e.shiftKey) { e.preventDefault(); viewer.rotate(-90); }
+    else if (mod && k === 'h' && !typing) { e.preventDefault(); ACTIONS.readMode(); }
     else if (k === 'f11') { e.preventDefault(); togglePresent(); }
     else if (mod && k === 'tab') { e.preventDefault(); cycleTab(e.shiftKey ? -1 : 1); }
-    else if (!mod && !e.target.matches('input, textarea, [contenteditable]')) {
+    else if (!mod && !typing) {
       if (k === 'h') setTool('hand');
       else if (k === 'v') setTool('select');
+      else if (k === 'home' && active) { e.preventDefault(); viewer.goToPage(1); }
+      else if (k === 'end' && active) { e.preventDefault(); viewer.goToPage(active.numPages); }
       else if (k === 'f3') { e.preventDefault(); gotoHit((active?.currentHit || 0) + 1); }
       else if (k === 'delete' && viewer.selectedId) { e.preventDefault(); deleteAnnot(viewer.selectedId); }
     }
@@ -2026,6 +2424,7 @@ async function boot() {
     openFromBytes, openPath, runSearch, createAnnot, promptNote, undo, redo,
     pushSnapshot, renderSidebar, openToolPanel, setTool, signatureModal, imageRatio,
     doMovePage, rotateSelected, applyTheme,
+    modal, setViewMode, openCanvasView, setLayoutMode, comparePdfBytes,
   });
   const openArg = new URLSearchParams(location.search).get('open');
   if (openArg) await openPath(openArg);

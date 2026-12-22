@@ -29,6 +29,7 @@ export function registerSmoke({
   openFromBytes, openPath, runSearch, createAnnot, promptNote, undo, redo,
   pushSnapshot, renderSidebar, openToolPanel, setTool, signatureModal, imageRatio,
   doMovePage, rotateSelected, applyTheme,
+  modal, setViewMode, openCanvasView, setLayoutMode, comparePdfBytes,
 }) {
   window.__minipdfSmoke = async (scene = 'read') => {
     const out = { scene, steps: [] };
@@ -189,6 +190,128 @@ export function registerSmoke({
         const cropBox = ld4.getPages()[0].getCropBox();
         out.cropBox = { orig: [Math.round(origSz.width), Math.round(origSz.height)], cropped: [Math.round(cropBox.width), Math.round(cropBox.height)] };
         out.steps.push('acrobat-ext');
+      } else if (scene === 'v2-bugs') {
+        // 1) 工具栏 zoomIn 按钮有效
+        const z0 = viewer.scale;
+        document.querySelector('#toolbar [data-act="zoomIn"]')?.click();
+        await new Promise((r) => setTimeout(r, 150));
+        out.zoomIncreased = viewer.scale > z0;
+
+        // 2) modal() 点取消返回 null，绝不执行 collect()
+        let collectCalled = false;
+        const pModal = modal({
+          title: '测试', body: document.createElement('div'),
+          actions: [{ label: '取消', value: null }, { label: '确定', value: 'ok', primary: true }],
+          collect: () => { collectCalled = true; return 'SHOULD_NOT_HAPPEN'; },
+        });
+        await new Promise((r) => setTimeout(r, 80));
+        document.querySelector('.modal-foot .btn')?.click();
+        const modalRes = await pModal;
+        out.modalCancelNull = modalRes === null && !collectCalled;
+
+        // 3) #annotBar 所有工具图标均不是默认 info 占位
+        const barBtns = Array.from(document.querySelectorAll('#annotBar button[data-tool]'));
+        out.barToolCount = barBtns.length;
+        const infoSvgPath = 'M12 11v6';
+        out.barBadIcons = barBtns.filter((b) => b.innerHTML.includes(infoSvgPath)).map((b) => b.dataset.tool);
+
+        // 4) 多行下划线渲染出多个 .ul-seg 子矩形
+        S.silentNote = true;
+        createAnnot({ page: 1, type: 'underline', rects: [[72, 640, 260, 654], [72, 620, 220, 634]], color: '#e8453c', content: '多行' });
+        createAnnot({ page: 1, type: 'highlight', rects: [[72, 580, 260, 594]], color: '#ffe14d', content: '自有高亮' });
+        S.silentNote = false;
+        viewer.renderAnnotations();
+        out.multiUlSegs = document.querySelectorAll('.annot.ul-group .ul-seg').length;
+
+        // 5) 保存后重开：readAnnotNames 识别自有高亮并标 removable: true
+        const saved = await ops.savePdf(active().bytes, active().annots.filter((a) => !a.inFile), {});
+        await openFromBytes(saved, { name: 'reopen-v2.pdf' });
+        await new Promise((r) => setTimeout(r, 700));
+        out.ownRemovable = active().annots.some((a) => a.type === 'highlight' && a.removable === true);
+        out.steps.push('v2-bugs');
+      } else if (scene === 'v2-ui') {
+        // 1) 主页 / 工具中心系统标签切换
+        setViewMode('tools');
+        await new Promise((r) => setTimeout(r, 150));
+        out.toolsViewOn = S.viewMode === 'tools' && !document.querySelector('#toolsCenter').classList.contains('hidden');
+        out.tcSections = document.querySelectorAll('#toolsCenter .tc-sec').length;
+        out.tcCards = document.querySelectorAll('#toolsCenter .tc-card').length;
+
+        setViewMode('home');
+        await new Promise((r) => setTimeout(r, 120));
+        out.homeViewOn = S.viewMode === 'home' && !document.querySelector('#welcome').classList.contains('hidden');
+
+        // 2) 切回文档 + 二级工具栏 #subbar
+        setViewMode('doc');
+        openToolPanel('annotate');
+        await new Promise((r) => setTimeout(r, 120));
+        out.subbarVisible = !document.querySelector('#subbar').classList.contains('hidden');
+        out.subbarBtns = document.querySelectorAll('#subbar .sb-btn').length;
+
+        // 3) 双页对开模式 #pages.spread
+        setLayoutMode('spread');
+        await new Promise((r) => setTimeout(r, 180));
+        out.spreadActive = document.querySelector('#pages').classList.contains('spread');
+        setLayoutMode('continuous');
+
+        // 4) 全画布组织页面网格视图
+        openCanvasView('organize');
+        await new Promise((r) => setTimeout(r, 350));
+        out.orgGridCards = document.querySelectorAll('#appCanvas .org-grid .org-card').length;
+        out.steps.push('v2-ui');
+      } else if (scene === 'v2-features') {
+        // 1) 快捷标记 checkmark + cross 写入内容流 XObject
+        const bMark = await ops.savePdf(active().bytes, [
+          { id: 'm1', page: 1, type: 'checkmark', rects: [[72, 500, 94, 522]], color: '#268e6c' },
+          { id: 'm2', page: 1, type: 'cross', rects: [[110, 500, 132, 522]], color: '#d7373f' },
+          { id: 'l1', page: 1, type: 'line', rects: [[72, 460, 220, 480]], points: [[72, 470], [220, 470]], color: '#1473e6', strokeWidth: 3 },
+        ], {});
+        const ldM = await window.PDFLib.PDFDocument.load(bMark);
+        const xoM = ldM.getPages()[0].node.Resources()?.lookup(window.PDFLib.PDFName.of('XObject'));
+        out.markXObjects = xoM ? xoM.keys().length : 0;
+        const dM = await loadPdf(bMark);
+        out.lineSaved = (await (await dM.pdf.getPage(1)).getAnnotations({ intent: 'display' })).some((a) => a.subtype === 'Line');
+
+        // 2) 文档底层背景（前置 /Contents）不破坏正文文本量
+        const txtBefore = (await getTextContent(active().pdf, 1)).items.map((x) => x.str).join('').length;
+        const bBg = await ops.addBackground(active().bytes, { color: '#fff3cd', opacity: 0.45 });
+        const dBg = await loadPdf(bBg);
+        const txtAfter = (await getTextContent(dBg.pdf, 1)).items.map((x) => x.str).join('').length;
+        out.bgTextPreserved = txtBefore === txtAfter && txtAfter > 0;
+        const ldBg = await window.PDFLib.PDFDocument.load(bBg);
+        out.bgContentsIsArray = ldBg.getPages()[0].node.lookup(window.PDFLib.PDFName.of('Contents')) instanceof window.PDFLib.PDFArray;
+
+        // 3) 贝茨编号
+        const bBates = await ops.addBatesNumbering(active().bytes, { prefix: 'CASE-', start: 100, digits: 5 });
+        const ldB = await window.PDFLib.PDFDocument.load(bBates);
+        const xoB = ldB.getPages()[0].node.Resources()?.lookup(window.PDFLib.PDFName.of('XObject'));
+        out.batesXObjects = xoB ? xoB.keys().length : 0;
+
+        // 4) 准备表单 addFormFields 双侧读回
+        const bF = await ops.addFormFields(active().bytes, [
+          { page: 1, fieldType: 'text', name: 'v2User', defaultValue: 'Alice', rect: [72, 320, 220, 344] },
+          { page: 1, fieldType: 'check', name: 'v2Agree', defaultValue: true, rect: [240, 320, 258, 338] },
+        ]);
+        const ldF = await window.PDFLib.PDFDocument.load(bF);
+        out.formTextBack = ldF.getForm().getTextField('v2User').getText();
+        out.formCheckBack = ldF.getForm().getCheckBox('v2Agree').isChecked();
+        const dF = await loadPdf(bF);
+        const wF = await (await dF.pdf.getPage(1)).getAnnotations({ intent: 'display' });
+        out.pdfjsFieldNames = wF.filter((a) => a.subtype === 'Widget').map((a) => a.fieldName);
+
+        // 5) 创建空白 PDF + 比较文件 + 文档清理
+        const bBlank = await ops.createBlankPdf({ count: 2 });
+        const dBlank = await loadPdf(bBlank);
+        out.blankPages = dBlank.numPages;
+
+        const cmp = await comparePdfBytes(active().bytes, bBlank);
+        out.compareChangedPages = cmp.changedPages.length;
+
+        const bMeta = await ops.setMetadata(active().bytes, { title: 'SecretTitle' });
+        const bClean = await ops.sanitizePdf(bMeta, { clearMeta: true, clearAnnots: true });
+        const ldC = await window.PDFLib.PDFDocument.load(bClean);
+        out.sanitizedTitle = ldC.getTitle() || '';
+        out.steps.push('v2-features');
       } else if (scene === 'edit' || scene === 'edit-saved' || scene === 'edit-zoom' || scene === 'edit-clean') {
         const clean = scene === 'edit-clean';
         openToolPanel('annotate');

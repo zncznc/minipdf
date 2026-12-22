@@ -422,8 +422,91 @@ export function createPanels({ S, getActive, viewer, markDirty, pushSnapshot, re
           } catch (e) { toast('写入失败：' + e.message, 'err'); }
         },
       }),
+      h('div', { class: 'hr' }),
+      h('div', { class: 'fld-label', text: '文档背景（置于内容底层，不遮挡文字）' }),
+    );
+    const bgCol = h('input', { type: 'color', value: '#fff3cd', class: 'color-input' });
+    const bgOp = h('input', { type: 'number', value: '0.45', min: '0.05', max: '1', step: '0.05', style: { width: '78px' } });
+    body.append(
+      h('div', { class: 'row' }, h('label', { class: 'fld' }, '背景色', bgCol), h('label', { class: 'fld' }, '强度', bgOp)),
+      h('button', {
+        class: 'btn small', text: '写入背景色',
+        onclick: async () => {
+          if (!d) return toast('请先打开 PDF', 'err');
+          try {
+            pushSnapshot();
+            d.bytes = await ops.addBackground(d.bytes, { color: bgCol.value, opacity: Number(bgOp.value) || 0.45 });
+            d.dirty = true;
+            await reloadDoc(d);
+            toast('背景色已写入底层', 'ok');
+          } catch (e) { toast('写入失败：' + e.message, 'err'); }
+        },
+      }),
+      h('div', { class: 'hr' }),
+      h('div', { class: 'fld-label', text: '贝茨编号（Bates Numbering）' }),
+    );
+    const btPrefix = h('input', { type: 'text', value: 'DOC-' });
+    const btStart = h('input', { type: 'number', value: '1', min: '0', style: { width: '72px' } });
+    const btDigits = h('input', { type: 'number', value: '6', min: '1', max: '12', style: { width: '64px' } });
+    const btPos = h('select', { class: 'sel' },
+      ...[['bottom-right', '右下角'], ['bottom-center', '底部居中'], ['bottom-left', '左下角'], ['top-right', '右上角'], ['top-center', '顶部居中'], ['top-left', '左上角']]
+        .map(([v, l]) => h('option', { value: v, text: l })),
+    );
+    body.append(
+      h('label', { class: 'fld' }, '前缀', btPrefix),
+      h('div', { class: 'row' }, h('label', { class: 'fld' }, '起始值', btStart), h('label', { class: 'fld' }, '位数', btDigits)),
+      h('label', { class: 'fld' }, '位置', btPos),
+      h('button', {
+        class: 'btn small', text: '写入贝茨编号',
+        onclick: async () => {
+          if (!d) return toast('请先打开 PDF', 'err');
+          try {
+            pushSnapshot();
+            d.bytes = await ops.addBatesNumbering(d.bytes, {
+              prefix: btPrefix.value, start: Number(btStart.value) || 1,
+              digits: Number(btDigits.value) || 6, position: btPos.value,
+            });
+            d.dirty = true;
+            await reloadDoc(d);
+            toast('贝茨编号已写入全部页面', 'ok');
+          } catch (e) { toast('写入失败：' + e.message, 'err'); }
+        },
+      }),
     );
   }
 
-  return { selectedTextbox, textStyleOf, applyTextStyle, buildTextPanel, buildObjPanel, buildMeasurePanel, buildStampPanel, buildWatermarkPanel };
+  function buildFormsPanel(body, { onCommitNewFields, onClearForm, onExportFormJson, onImportFormJson }) {
+    const d = getActive();
+    body.append(h('p', { text: '选择字段类型并在页面上拖拽创建标准 AcroForm 表单字段。' }));
+    body.append(h('div', { class: 'chips' },
+      h('button', { class: 'chip' + (S.tool === 'form_text' ? ' active' : ''), text: '文本字段', onclick: () => setTool('form_text') }),
+      h('button', { class: 'chip' + (S.tool === 'form_check' ? ' active' : ''), text: '复选框', onclick: () => setTool('form_check') }),
+      h('button', { class: 'chip' + (S.tool === 'form_dropdown' ? ' active' : ''), text: '下拉列表', onclick: () => setTool('form_dropdown') }),
+    ));
+    const list = d?.newFields || [];
+    const sel = list.find((f) => f.id === viewer.selectedId);
+    if (sel) {
+      const nameInp = h('input', { type: 'text', value: sel.name });
+      const defInp = h('input', { type: 'text', value: sel.defaultValue || '' });
+      nameInp.addEventListener('change', () => { sel.name = nameInp.value.trim() || sel.name; viewer.renderAnnotations(); });
+      defInp.addEventListener('change', () => { sel.defaultValue = defInp.value; });
+      body.append(h('div', { class: 'hr' }), h('div', { class: 'fld-label', text: '选中字段属性' }), h('label', { class: 'fld' }, '字段名称', nameInp), h('label', { class: 'fld' }, '默认值', defInp));
+      if (sel.fieldType === 'dropdown') {
+        const optsTa = h('textarea', { style: { minHeight: '64px' } });
+        optsTa.value = sel.options || '选项 1\n选项 2';
+        optsTa.addEventListener('change', () => { sel.options = optsTa.value; });
+        body.append(h('label', { class: 'fld' }, '下拉选项（每行一个）', optsTa));
+      }
+      body.append(h('button', { class: 'btn small danger', text: '删除此草稿字段', onclick: () => { d.newFields = d.newFields.filter((x) => x.id !== sel.id); viewer.selectedId = null; viewer.renderAnnotations(); openToolPanel('forms'); } }));
+    }
+    body.append(h('div', { class: 'hr' }), h('div', { class: 'kv' }, h('span', { text: '待写入新字段' }), h('b', { text: String(list.length) })));
+    body.append(h('button', { class: 'btn primary', text: '将新字段写入 PDF', onclick: onCommitNewFields }));
+    body.append(h('div', { class: 'hr' }), h('div', { class: 'row' },
+      h('button', { class: 'btn small', text: '导出 JSON', onclick: onExportFormJson }),
+      h('button', { class: 'btn small', text: '导入 JSON', onclick: onImportFormJson }),
+    ));
+    body.append(h('button', { class: 'btn small danger', text: '清空已填表单值', onclick: onClearForm }));
+  }
+
+  return { selectedTextbox, textStyleOf, applyTextStyle, buildTextPanel, buildObjPanel, buildMeasurePanel, buildStampPanel, buildWatermarkPanel, buildFormsPanel };
 }
