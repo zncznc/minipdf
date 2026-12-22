@@ -283,6 +283,7 @@ async function openFromBytes(bytes, { path = null, name = '未命名.pdf', activ
       future: [],
       dirty: false,
       searchHits: [],
+      searchIndex: new Map(),
       currentHit: -1,
       ui: { pageIndex: 0, scaleMode: 'fit-width', scale: 1, rotation: 0 },
       loadedAt: Date.now(),
@@ -381,6 +382,7 @@ async function reloadDoc(d, { keepBytes = false } = {}) {
   d.outline = loaded.outline;
   d.attachments = loaded.attachments;
   d.searchHits = [];
+  d.searchIndex = new Map();
   d.currentHit = -1;
   d.ui.pageIndex = Math.min(d.ui.pageIndex, d.numPages - 1);
   viewer.setDoc(d, { restore: true });
@@ -720,6 +722,23 @@ function renderHits(box, d) {
   box.append(list);
 }
 
+function buildPageSearchIndex(tc) {
+  const parts = [];
+  const items = [];
+  let len = 0;
+  for (let i = 0; i < tc.items.length; i++) {
+    const it = tc.items[i];
+    if (!it.str) continue;
+    const start = len;
+    parts.push(it.str);
+    len += it.str.length;
+    items.push({ start, end: len, str: it.str, x: it.transform[4], y: it.transform[5], w: it.width, h: it.height || 10 });
+    if (it.hasEOL) { parts.push('\n'); len += 1; }
+  }
+  const text = parts.join('');
+  return { text, lower: text.toLowerCase(), items };
+}
+
 async function runSearch(query, caseSensitive = false) {
   const d = active;
   if (!d) return;
@@ -737,27 +756,28 @@ async function runSearch(query, caseSensitive = false) {
   body.append(status);
   d.searchHits = [];
   d.currentHit = -1;
+  if (!d.searchIndex) d.searchIndex = new Map();
   const needle = caseSensitive ? query : query.toLowerCase();
   for (let p = 1; p <= d.numPages; p++) {
-    const tc = await getTextContent(d.pdf, p);
-    let text = '';
-    const items = [];
-    for (const it of tc.items) {
-      if (!it.str) continue;
-      const start = text.length;
-      text += it.str;
-      items.push({ start, end: text.length, str: it.str, x: it.transform[4], y: it.transform[5], w: it.width, h: it.height || 10 });
-      if (it.hasEOL) text += '\n';
+    let pageIdx = d.searchIndex.get(p);
+    if (!pageIdx) {
+      const tc = await getTextContent(d.pdf, p);
+      pageIdx = buildPageSearchIndex(tc);
+      d.searchIndex.set(p, pageIdx);
     }
-    const hay = caseSensitive ? text : text.toLowerCase();
+    const { text, lower, items } = pageIdx;
+    const hay = caseSensitive ? text : lower;
+    const nItems = items.length;
     let from = 0;
+    let cursor = 0;
     while (from <= hay.length) {
       const idx = hay.indexOf(needle, from);
       if (idx < 0) break;
       const end = idx + needle.length;
+      while (cursor < nItems && items[cursor].end <= idx) cursor++;
       const rects = [];
-      for (const item of items) {
-        if (item.end <= idx) continue;
+      for (let j = cursor; j < nItems; j++) {
+        const item = items[j];
         if (item.start >= end) break;
         const s = Math.max(0, idx - item.start);
         const e = Math.min(item.str.length, end - item.start);
